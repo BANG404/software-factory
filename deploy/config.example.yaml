@@ -47,7 +47,7 @@ repositories:
         profile: pull-request-review
     schedules:
       - id: weekly-full-review
-        cron: '0 9 * * 1'
+        cron: '0 9 * * 1' # Monday at 09:00 in the schedule's time zone
         timeZone: Asia/Shanghai
         catchUpMinutes: 45
         profile: periodic-review

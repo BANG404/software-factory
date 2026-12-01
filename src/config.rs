@@ -4,7 +4,7 @@ use crate::contracts::{
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, TimeDelta, Utc};
 use chrono_tz::Tz;
-use cron::Schedule;
+use croner::Cron;
 use globset::GlobBuilder;
 use std::{collections::HashSet, str::FromStr};
 
@@ -113,14 +113,13 @@ fn valid_list(items: &[String]) -> bool {
             .all(|v| !v.is_empty() && v.len() <= 200 && !v.chars().any(char::is_control))
 }
 
-fn parse_schedule(rule: &ScheduleRule) -> Result<(Schedule, Tz)> {
+fn parse_schedule(rule: &ScheduleRule) -> Result<(Cron, Tz)> {
     ensure!(
         rule.cron.split_whitespace().count() == 5,
         "rule {} requires a five-field cron expression",
         rule.id
     );
-    let cron =
-        Schedule::from_str(&format!("0 {}", rule.cron)).context("invalid cron expression")?;
+    let cron = Cron::from_str(&rule.cron).context("invalid cron expression")?;
     let tz =
         Tz::from_str(&rule.time_zone).map_err(|_| anyhow::anyhow!("invalid schedule time zone"))?;
     Ok((cron, tz))
@@ -134,20 +133,22 @@ pub fn scheduled_tick(
 ) -> Result<Option<DateTime<Utc>>> {
     let (cron, tz) = parse_schedule(rule)?;
     let from = from.max(
-        now - TimeDelta::minutes(i64::from(rule.catch_up_minutes)) + TimeDelta::milliseconds(1),
+        now - TimeDelta::minutes(i64::from(rule.catch_up_minutes)) + TimeDelta::nanoseconds(1),
     );
     let end = until
-        .unwrap_or(now + TimeDelta::milliseconds(1))
-        .min(now + TimeDelta::milliseconds(1));
+        .unwrap_or(now + TimeDelta::nanoseconds(1))
+        .min(now + TimeDelta::nanoseconds(1));
     if from >= end {
         return Ok(None);
     }
-    let after = (from - TimeDelta::milliseconds(1)).with_timezone(&tz);
+    let latest_second = (end - TimeDelta::nanoseconds(1)).timestamp();
+    let latest_minute = DateTime::from_timestamp(latest_second.div_euclid(60) * 60, 0)
+        .context("schedule window is out of range")?;
     Ok(cron
-        .after(&after)
+        .find_previous_occurrence(&latest_minute.with_timezone(&tz), true)
+        .ok()
         .map(|tick| tick.with_timezone(&Utc))
-        .take_while(|tick| *tick < end)
-        .last())
+        .filter(|tick| *tick >= from))
 }
 
 pub fn parse_config(source: &str) -> Result<Config> {
@@ -318,10 +319,8 @@ pub fn parse_config(source: &str) -> Result<Config> {
                 "invalid scheduling bounds"
             );
             let (cron, tz) = parse_schedule(rule)?;
-            ensure!(
-                cron.upcoming(tz).next().is_some(),
-                "schedule does not occur"
-            );
+            cron.find_next_occurrence(&Utc::now().with_timezone(&tz), true)
+                .context("schedule does not occur")?;
         }
     }
     Ok(config)
@@ -355,4 +354,37 @@ pub fn matches_event(rule: &EventRule, event: &NormalizedEvent) -> bool {
             .as_ref()
             .is_none_or(|command| event.comment_command.as_ref() == Some(command))
         && (event.kind != EventType::Push || event.head_sha.is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn schedules_use_standard_weekday_numbers_and_configuration_boundaries() -> Result<()> {
+        let monday = Utc.with_ymd_and_hms(2026, 12, 7, 1, 0, 0).unwrap();
+        let now = monday + TimeDelta::minutes(5);
+        let mut rule = ScheduleRule {
+            id: "weekly".into(),
+            cron: "0 9 * * 1".into(),
+            time_zone: "Asia/Shanghai".into(),
+            catch_up_minutes: 180,
+            profile: "audit".into(),
+        };
+        assert_eq!(scheduled_tick(&rule, now, monday, None)?, Some(monday));
+        assert_eq!(
+            scheduled_tick(&rule, now, monday - TimeDelta::minutes(1), Some(monday))?,
+            None
+        );
+        rule.cron = "0 9 1 * 1".into();
+        assert_eq!(scheduled_tick(&rule, now, monday, None)?, Some(monday));
+
+        let sunday = monday - TimeDelta::days(1);
+        for weekday in [0, 7] {
+            rule.cron = format!("0 9 * * {weekday}");
+            assert_eq!(scheduled_tick(&rule, sunday, sunday, None)?, Some(sunday));
+        }
+        Ok(())
+    }
 }

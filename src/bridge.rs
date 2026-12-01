@@ -1048,7 +1048,8 @@ async fn canonicalize_env(name: &str) -> Result<PathBuf> {
 
 async fn shutdown_signal() {
     #[cfg(unix)]
-    if let Ok(mut term) = tokio::signal::unix(tokio::signal::unix::SignalKind::terminate()) {
+    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
         tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} }
         return;
     }
