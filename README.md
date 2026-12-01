@@ -66,6 +66,16 @@ curl -fsS \
 
 The schedule initiates a review. An authorized maintainer makes the approval decision. The approval digest binds the review package and proposed publication to a specific revision. If the approval quorum is reached and publication is enabled for the registered repository, the publisher uses a repository-scoped GitHub App installation token to send the Issue. The repository's existing PR and CI/CD workflows remain responsible for source, workflow, and deployment changes.
 
+### Dispatch authorized repair tasks
+
+The Linux `issue-dispatch` binary drives a compatible IssueRelay executor over
+its private listener socket. It selects labeled issues and configured resume
+commands, acknowledges each snapshot, and leaves issues open at verified
+delivery. The executor retains ownership of trusted authors, Codex sessions,
+worktrees, checks, pull requests, and delivery reconciliation. The dispatcher
+uses the executor's existing issue and comment feed. Its only credential is
+access to the local socket. See the [migration and operation guide](docs/issue-dispatch.md).
+
 ## Runtime updates and recovery
 
 - **Repository configuration.** Publish an incremented, valid `revision` through the mounted configuration source. The service preserves the latest valid revision on malformed input. New jobs use the active configuration, and accepted jobs retain their pinned input, including model selection. To roll back rules, publish the earlier content under a new revision. Revoking repository access or Issue publication takes effect on subsequent authorization checks.
