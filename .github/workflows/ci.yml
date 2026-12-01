@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: software_factory
+          POSTGRES_PASSWORD: local-ci-only
+          POSTGRES_DB: software_factory_test
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 15
+        ports:
+          - 5432/tcp
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.95.0 --profile minimal --component rustfmt --component clippy
+      - run: cargo +1.95.0 fmt --all --check
+      - run: cargo +1.95.0 clippy --locked --all-targets -- -D warnings
+      - run: cargo +1.95.0 test --locked --all-targets
+      - name: Run PostgreSQL integration tests
+        env:
+          SOFTWARE_FACTORY_TEST_DATABASE_URL: postgres://software_factory:local-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/software_factory_test
+        run: cargo +1.95.0 test --locked --test platform -- --ignored
+      - run: cargo +1.95.0 build --locked --release --bins
+      - name: Start platform against PostgreSQL
+        env:
+          SOFTWARE_FACTORY_DATABASE_URL: postgres://software_factory:local-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres
+          SOFTWARE_FACTORY_LISTEN: 127.0.0.1:8080
+          SOFTWARE_FACTORY_ROLE: api
+          SOFTWARE_FACTORY_GITHUB_APP_ID: '1'
+          SOFTWARE_FACTORY_GITHUB_BOT_LOGIN: 'ci-smoke[bot]'
+        run: |
+          work_dir=$(mktemp -d)
+          export SOFTWARE_FACTORY_CONFIG="$work_dir/config.yaml"
+          export SOFTWARE_FACTORY_GITHUB_APP_KEY_FILE="$work_dir/unused-key.pem"
+          export SOFTWARE_FACTORY_AUTH_FILE="$work_dir/auth.json"
+          export SOFTWARE_FACTORY_WEBHOOK_SECRETS_FILE="$work_dir/webhook.json"
+          printf 'schemaVersion: 1\nrevision: 1\nprofiles: {}\nrepositories: []\n' > "$SOFTWARE_FACTORY_CONFIG"
+          printf '{"users":{},"admins":[]}' > "$SOFTWARE_FACTORY_AUTH_FILE"
+          printf '["local-ci-dummy-webhook-secret"]' > "$SOFTWARE_FACTORY_WEBHOOK_SECRETS_FILE"
+
+          target/release/software-factory &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; rm -r "$work_dir"' EXIT
+          for _ in {1..40}; do
+            if curl -fsS -o /dev/null http://127.0.0.1:8080/readyz; then
+              exit 0
+            fi
+            kill -0 "$pid"
+            sleep 1
+          done
+          exit 1

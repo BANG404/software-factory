@@ -1,0 +1,24 @@
+[Unit]
+Description=mTLS bridge for the dedicated repository review Codex daemon
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=software-factory
+Group=software-factory
+UMask=0077
+WorkingDirectory=/var/lib/software-factory/empty
+EnvironmentFile=/etc/software-factory/bridge/bridge.env
+Environment=RUST_LOG=info
+ExecStart=/usr/local/bin/software-factory-bridge
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=25s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/software-factory/checkpoints /var/lib/software-factory/runtime /var/lib/software-factory/worktree-template/.git /var/lib/software-factory/worktrees
+
+[Install]
+WantedBy=multi-user.target

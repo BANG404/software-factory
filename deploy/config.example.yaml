@@ -1,0 +1,76 @@
+schemaVersion: 1
+revision: 1
+profiles:
+  pull-request-review:
+    scope: diff
+    checks: [code, ci-config, security-static]
+    publication: 'off'
+  periodic-review:
+    scope: full-tree
+    checks: [code, proposals, ci-config, recent-workflows, cleanup, security-static]
+    codexAccount: secondary
+    defaultModel: example-general-model
+    models:
+      security-static: example-security-model
+    publication: after-human-approval
+    workflowLookbackDays: 30
+    maxFiles: 4000
+    maxBlobBytes: 80000
+    maxBatchBytes: 32000
+  on-demand-review:
+    scope: full-tree
+    checks: [code, proposals, cleanup, security-static]
+    defaultModel: example-general-model
+    models:
+      code: example-code-model
+    publication: on-findings
+repositories:
+  - url: https://github.com/example-org/example-service
+    repositoryId: 100001
+    installationId: 10001
+    ref: refs/heads/main
+    modelAccess: false
+    codexAccount: primary
+    publicationEnabled: true
+    proposalSources:
+      files: ['docs/proposals/**/*.md']
+      issueLabels: [optimization-proposal]
+    approval:
+      users: [example-maintainer, example-reviewer]
+      quorum: 2
+    events:
+      - id: review-service-pr
+        type: pull_request
+        actions: [opened, reopened, synchronize]
+        baseRefs: [refs/heads/main]
+        includePaths: ['src/**', '.github/workflows/**', 'Cargo.toml', 'Cargo.lock']
+        profile: pull-request-review
+    schedules:
+      - id: weekly-full-review
+        cron: '0 9 * * 1'
+        timeZone: Asia/Shanghai
+        catchUpMinutes: 45
+        profile: periodic-review
+  - url: https://github.com/example-org/example-toolkit
+    repositoryId: 100002
+    installationId: 10001
+    ref: refs/heads/main
+    modelAccess: false
+    publicationEnabled: true
+    proposalSources:
+      files: ['proposals/**/*.md']
+      issueLabels: [optimization-proposal]
+    events:
+      - id: explicit-issue-request
+        type: issues
+        actions: [opened, labeled]
+        issueLabels: [review-requested]
+        issueActors: [example-maintainer]
+        profile: on-demand-review
+      - id: explicit-comment-command
+        type: issue_comment
+        actions: [created]
+        issueLabels: [review-requested]
+        issueActors: [example-maintainer]
+        commentCommand: /review
+        profile: on-demand-review

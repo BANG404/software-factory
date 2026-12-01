@@ -1,0 +1,25 @@
+[Unit]
+Description=Dedicated Codex daemon for repository reviews
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=true
+User=software-factory
+Group=software-factory
+UMask=0077
+WorkingDirectory=/var/lib/software-factory/empty
+Environment=CODEX_HOME=/var/lib/software-factory/runtime
+ExecStart=/usr/local/bin/codex app-server daemon start
+ExecStop=/usr/local/bin/codex app-server daemon stop
+TimeoutStopSec=75
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/software-factory/runtime
+InaccessiblePaths=/etc/software-factory/bridge /var/lib/software-factory/checkpoints
+
+[Install]
+WantedBy=multi-user.target

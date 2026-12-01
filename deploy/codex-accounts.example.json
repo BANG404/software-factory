@@ -1,0 +1,17 @@
+{
+  "default": "primary",
+  "accounts": {
+    "primary": {
+      "url": "https://codex-primary.example.internal:8443",
+      "caFile": "/etc/software-factory/bridge-accounts/primary-ca.crt",
+      "certFile": "/etc/software-factory/bridge-accounts/primary-client.crt",
+      "keyFile": "/etc/software-factory/bridge-accounts/primary-client.key"
+    },
+    "secondary": {
+      "url": "https://codex-secondary.example.internal:8443",
+      "caFile": "/etc/software-factory/bridge-accounts/secondary-ca.crt",
+      "certFile": "/etc/software-factory/bridge-accounts/secondary-client.crt",
+      "keyFile": "/etc/software-factory/bridge-accounts/secondary-client.key"
+    }
+  }
+}

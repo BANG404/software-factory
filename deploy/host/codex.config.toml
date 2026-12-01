@@ -1,0 +1,27 @@
+approval_policy = "never"
+sandbox_mode = "read-only"
+web_search = "disabled"
+allow_login_shell = false
+
+[features]
+apps = false
+auth_elicitation = false
+browser_use = false
+code_mode = false
+code_mode_host = false
+computer_use = false
+goals = false
+hooks = false
+image_generation = false
+in_app_browser = false
+memories = false
+multi_agent = false
+multi_agent_v2 = false
+plugins = false
+remote_plugin = false
+shell_snapshot = false
+shell_tool = false
+skill_mcp_dependency_install = false
+skill_search = false
+standalone_web_search = false
+view_image = false

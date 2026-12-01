@@ -1,0 +1,10 @@
+/target/
+.env
+.env.*
+!*.example
+config.yaml
+secrets/
+*.pem
+*.key
+*.sqlite*
+coverage/
