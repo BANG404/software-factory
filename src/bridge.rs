@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     io::Cursor,
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -632,6 +632,7 @@ impl Runtime {
                     &path,
                     &host.home.join("worktrees"),
                     checkpoint.issued.is_some(),
+                    batch,
                 )
                 .await?;
             if let Some(issued) = checkpoint.issued {
@@ -1056,6 +1057,44 @@ async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
+async fn native_projects(home: &Path) -> Result<BTreeMap<u64, PathBuf>> {
+    let Some(file) = std::env::var_os("REVIEW_CODEX_PROJECTS_FILE").map(PathBuf::from) else {
+        return Ok(BTreeMap::new());
+    };
+    ensure!(
+        file.is_absolute(),
+        "native project configuration file must use an absolute path"
+    );
+    const LIMIT: u64 = 64 * 1024;
+    let mut bytes = Vec::new();
+    tokio::fs::File::open(&file)
+        .await
+        .context("open native project configuration")?
+        .take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    ensure!(
+        bytes.len() as u64 <= LIMIT,
+        "native project configuration exceeds size limit"
+    );
+    let mut projects: BTreeMap<u64, PathBuf> =
+        serde_json::from_slice(&bytes).context("validate native project configuration")?;
+    for project in projects.values_mut() {
+        ensure!(
+            project.is_absolute(),
+            "native project directories must use absolute paths"
+        );
+        *project = tokio::fs::canonicalize(&*project)
+            .await
+            .context("resolve native project directory")?;
+        ensure!(
+            !project.starts_with(home) && !home.starts_with(project),
+            "native project and Codex home must be separate"
+        );
+    }
+    Ok(projects)
+}
+
 pub async fn run_server() -> Result<()> {
     let mode = std::env::var("REVIEW_CODEX_MODE").unwrap_or_else(|_| "native-worktree".to_owned());
     let use_native = match mode.as_str() {
@@ -1125,13 +1164,18 @@ pub async fn run_server() -> Result<()> {
     } else {
         host.verify().await?;
     }
-    let worktrees = GitWorktrees::new(
+    let mut worktrees = GitWorktrees::new(
         git_binary,
         template,
         worktree_root,
         std::env::var("REVIEW_CODEX_TEMPLATE_REF").ok(),
     )
     .await?;
+    if use_native {
+        worktrees
+            .set_native_projects(native_projects(&host.home).await?)
+            .await?;
+    }
     let db =
         Connection::open(required("REVIEW_BRIDGE_DB")?).context("open bridge SQLite database")?;
     let daemon_host = host.clone();

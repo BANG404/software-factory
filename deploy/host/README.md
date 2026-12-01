@@ -34,6 +34,7 @@ Start `software-factory-bridge.service` for the default native mode. To use daem
 | `REVIEW_CODEX_VERSION` | Expected CLI version. Daemon mode checks the running daemon version as well |
 | `REVIEW_CODEX_TEMPLATE_REPO`, `REVIEW_CODEX_WORKTREES` | Absolute paths to the dedicated template repository and scratch root |
 | `REVIEW_CODEX_TEMPLATE_REF`, `REVIEW_GIT_BINARY` | Optional full template commit SHA and absolute Git executable path. Defaults are the template's `HEAD` at startup and `git` from the service's `PATH` |
+| `REVIEW_CODEX_PROJECTS_FILE` | Optional absolute JSON file mapping numeric GitHub repository IDs to trusted Git roots. Read at bridge startup in native mode |
 | `REVIEW_CODEX_TRUSTED_INSTRUCTIONS` | Daemon mode JSON allowlist of absolute instruction file paths. Defaults to `[]` |
 | `REVIEW_CODEX_SOCKET` | Optional daemon mode override for the dedicated control socket path |
 | `REVIEW_BRIDGE_CA_FILE`, `REVIEW_BRIDGE_CERT_FILE`, `REVIEW_BRIDGE_KEY_FILE` | PEM trust bundle, server certificate chain, and server key |
@@ -52,11 +53,19 @@ Each `peers.json` key is a lowercase, 64-digit hexadecimal fingerprint. Its valu
 
 ## Worktree lifecycle
 
-In `native-worktree` mode the bridge creates an independent seed clone pinned to the trusted empty commit. It launches `codex --no-daemon exec --worktree --cd <seed>` and lets Codex register the detached checkout under the dedicated `CODEX_HOME/worktrees` directory. Keep the default Codex worktree root for this mode. Repository content arrives as bounded, redacted input data. A successful process and completion event produce a durable result receipt. The bridge removes the registered, clean checkout after saving the result. Interrupted, dirty, or ambiguous worktrees are retained for recovery or operator inspection.
+In `native-worktree` mode the bridge launches `codex exec --worktree --cd <root>`. For an unmapped repository it creates an independent seed clone pinned to the trusted empty commit, and repository content arrives as bounded, redacted input data. For a mapped repository it uses the specified trusted Git root and requires its local `HEAD` to equal the batch commit. Codex registers the detached checkout under the dedicated `CODEX_HOME/worktrees` directory. Keep the default Codex worktree root for this mode.
+
+The native CLI runs its App Server in the same process and keeps session history separate from the resident daemon. Both native paths use the read-only sandbox and disable approvals, command execution, hooks, and connectors. A successful process and completion event produce a durable result receipt. The bridge removes only clean, registered checkouts it owns after saving the result. Interrupted, dirty, and ambiguous worktrees remain available for recovery or inspection.
 
 In `daemon` mode the bridge provisions a detached worktree from the trusted template and sends its path with the thread and turn requests. It validates instruction sources before sending evidence, saves thread and turn IDs, and reconciles uncertain requests with the daemon's stored history. The installed CLI's `exec --remote` path does not accept native worktree flags. [Codex 0.171.0 remote exec contract](https://github.com/openai/codex/blob/rust-v0.171.0/codex-rs/exec/src/remote.rs#L24-L31)
 
 For either mode, preserve the template, working root, Codex home, and SQLite checkpoints during recovery. Changing modes is a host rollout. Drain the old mode and route new batches to the replacement instance.
+
+### Use a trusted host checkout in native mode
+
+Copy [the project mapping example](projects.example.json) to `/etc/software-factory/bridge/projects.json` and set `REVIEW_CODEX_PROJECTS_FILE` to that path. Replace the example key and value with the GitHub repository's numeric ID and the absolute Git root on the host. The operator registers the correspondence and keeps the checkout at the exact commit to be reviewed. A mismatch prevents the batch from launching. Roll the bridge when changing the mapping file.
+
+Use a trusted primary Git checkout outside `REVIEW_CODEX_HOME`. The bridge rejects automatically loaded project instructions and configuration, Git config includes, checkout filters, and automatic submodule recursion. It verifies the detached worktree's commit before sending evidence. The service account needs read access to the checkout and write access to its Git metadata to register and retire worktrees. For the supplied systemd unit, keep the mapped checkout outside `/home` and add only its Git metadata path to `ReadWritePaths` in a service drop-in. Keep the bridge and its dedicated Codex home writable.
 
 ## Multiple Codex accounts
 

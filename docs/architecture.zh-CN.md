@@ -125,7 +125,7 @@ CI 运行数据通过 GitHub Actions API 分页采集。时间过滤命中结果
 
 ## 5. K3s 与宿主 Codex daemon
 
-默认 `native-worktree` 模式以每批独立的固定提交种子仓库运行 `codex --no-daemon exec --worktree --cd <seed>`，由 Codex 创建并登记 worktree。桥接服务在收到成功退出和结束事件后记录结果，仅回收已登记且干净的 worktree。启动结果无法确认时保留现场。使用 `REVIEW_CODEX_MODE=daemon` 可切换到下面的常驻 App Server 模式。 [宿主双模式部署](../deploy/host/README.md#worktree-lifecycle)
+默认 `native-worktree` 模式运行 `codex exec --worktree --cd <root>`，由 Codex 在专用 `CODEX_HOME/worktrees` 中创建并登记 worktree。宿主可通过 `REVIEW_CODEX_PROJECTS_FILE` 指定绝对路径的 JSON 文件，将 GitHub 仓库数字 ID 映射到经管理员确认的本机 Git 根目录。桥接服务在启动时读取映射，并在启动审查批次前校验本机 `HEAD` 与批次提交完全一致。未映射的仓库每批使用独立的空种子仓库。该命令在 CLI 进程内运行 App Server，审查历史独立于常驻 daemon。桥接服务在收到成功退出和结束事件后记录结果，仅回收由自身管理、已登记且干净的 worktree。启动结果无法确认时保留现场。使用 `REVIEW_CODEX_MODE=daemon` 可切换到常驻 App Server 模式。 [宿主双模式部署](../deploy/host/README.md#worktree-lifecycle)
 
 生产基线采用 Linux K3s 和专用 Linux 宿主或虚机。K3s Worker 使用 mTLS 调用宿主桥接服务。桥接服务在宿主侧用 `codex app-server proxy` 经标准输入输出转发到本机控制套接字，由专用服务账号运行的 `codex app-server daemon` 管理 Codex。桥接接口接收审查和批次 ID、已授权的仓库 ID、固定提交 SHA、检查类型、限长脱敏证据，以及可选模型和截止时间。宿主基于可信空 Git 提交为每个会话创建独立的 detached worktree，再将其作为 Codex 会话和轮次的工作目录。会话和任务结果持久化，待恢复任务保留原 worktree。守护进程路径与凭据按宿主环境配置。Windows 宿主需单独验证本机套接字、子进程和沙箱行为。 [宿主安装示例](../deploy/host/README.md) · [K3s 安装要求](https://docs.k3s.io/installation/requirements) · [Codex daemon](https://github.com/openai/codex/blob/main/codex-rs/app-server-daemon/README.md)
 
@@ -134,7 +134,7 @@ CI 运行数据通过 GitHub Actions API 分页采集。时间过滤命中结果
 ### 隔离与权限
 
 - 宿主以专用服务身份运行。Pod 只持有桥接鉴权凭据。控制套接字留在本机，桥接凭据、工作区和 Codex 用户配置独立于个人会话。宿主防火墙、mTLS、逐仓库授权和 K3s 网络策略共同限制访问。 [Kubernetes 网络策略](https://kubernetes.io/docs/concepts/services-networking/network-policies/)
-- 从 Git 对象构建只读审查数据，验证路径、链接、大小和内容摘要。Codex 在固定的可信工作目录接收脱敏后的限长证据。仓库的 `AGENTS.md`、脚本、工作流、日志和 Issue 正文均作为分析数据。宿主限制文件读取和外部连接，并关闭 hooks、插件、外部工具和命令执行。桥接校验 Codex 加载的指令来源和会话权限。项目验证命令由仓库已有的 CI/CD 执行。 [Codex 指令加载规则](https://learn.chatgpt.com/docs/agent-configuration/agents-md)
+- 从 Git 对象构建只读审查数据，验证路径、链接、大小和内容摘要。Codex 接收脱敏后的限长证据。通过证据通道传入的 `AGENTS.md`、脚本、工作流、日志和 Issue 正文均作为分析数据。启用本机项目映射时，管理员需要校验对应工作区的代码、项目指令、Git 配置和上级目录，并限制其写入权限。宿主保留只读沙箱及审批、hooks、插件、外部工具和命令执行限制。Daemon 桥接校验 Codex 加载的指令来源和会话权限。项目验证命令由仓库已有的 CI/CD 执行。 [Codex 指令加载规则](https://learn.chatgpt.com/docs/agent-configuration/agents-md)
 - 数据按仓库及信任级别隔离。配置允许进入模型的文件范围和数据分类，密钥检测在本地完成，原始密钥与受限证据留在授权渠道。检查快照、模型输出、应用日志和 Issue 的脱敏规则，记录保留期限、访问与删除行为。
 - GitHub App 仅安装到选中的仓库。快照服务使用短时、仓库限定的 `Contents: read` 凭据。订阅 PR 事件需要 `Pull requests: read`，CI 采集按需申请 `Actions: read` 或 `Checks: read`，读取提案 Issue 使用 `Issues: read`。发布器另取仓库限定的 `Issues: write` 凭据。审查 Worker 和 Codex 通过证据服务获取授权数据。 [GitHub App 安装令牌](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app) · [PR 事件权限](https://docs.github.com/en/webhooks/webhook-events-and-payloads#pull_request)
 
