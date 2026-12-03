@@ -1,0 +1,8 @@
+[Unit]
+Description=Run a scheduled Software Factory Codex review
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/software-factory/review.env
+ExecStart=/usr/bin/python3 -B %h/.local/share/software-factory/active/runtime/review/review_queue.py run
+UMask=0077

@@ -8,3 +8,8 @@ secrets/
 *.key
 *.sqlite*
 coverage/
+
+/runtime/executor/dist/
+/runtime/executor/node_modules/
+/runtime/review/__pycache__/
+/runtime/review/data/

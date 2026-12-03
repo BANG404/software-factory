@@ -1,0 +1,55 @@
+{
+  "type": "object",
+  "properties": {
+    "reason": {
+      "type": "string"
+    },
+    "proposal": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "topic": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "finding": {
+              "type": "string"
+            },
+            "change": {
+              "type": "string"
+            },
+            "acceptance": {
+              "type": "string"
+            },
+            "references": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "topic",
+            "title",
+            "finding",
+            "change",
+            "acceptance",
+            "references"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "required": [
+    "reason",
+    "proposal"
+  ],
+  "additionalProperties": false
+}

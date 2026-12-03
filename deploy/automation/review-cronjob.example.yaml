@@ -1,0 +1,43 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: software-factory-review
+  namespace: software-factory
+spec:
+  schedule: "0 2 * * *"
+  timeZone: Asia/Shanghai
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 900
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      template:
+        spec:
+          automountServiceAccountToken: false
+          nodeSelector:
+            kubernetes.io/hostname: factory-node
+          restartPolicy: Never
+          containers:
+            - name: enqueue-review
+              image: python:3.12-slim
+              command: [python3, -B, /release/runtime/review/review_queue.py, enqueue]
+              env:
+                - name: SOFTWARE_FACTORY_REVIEW_QUEUE
+                  value: /queue
+              volumeMounts:
+                - {name: release, mountPath: /release, readOnly: true}
+                - {name: queue, mountPath: /queue}
+              securityContext:
+                runAsNonRoot: true
+                runAsUser: 1000
+                runAsGroup: 1000
+                readOnlyRootFilesystem: true
+                allowPrivilegeEscalation: false
+                capabilities: {drop: [ALL]}
+          volumes:
+            - name: release
+              hostPath: {path: /srv/software-factory/release, type: Directory}
+            - name: queue
+              hostPath: {path: /srv/software-factory/review-queue, type: Directory}

@@ -4,6 +4,13 @@ Software Factory reviews selected GitHub repositories using per-repository rules
 
 [中文架构规范](docs/architecture.zh-CN.md) · [K3s setup](deploy/k3s/README.md) · [Host bridge setup](deploy/host/README.md) · [Repository configuration example](deploy/config.example.yaml)
 
+## Direct automation runtime
+
+Software Factory can schedule repository reviews directly with Codex and
+operate authorized repair tasks with its bundled executor. This mode uses
+GitHub CLI access, a durable review queue, and commit-pinned worktrees. See
+the [automation deployment guide](deploy/automation/README.md).
+
 ## What a review covers
 
 | Check | Evidence |

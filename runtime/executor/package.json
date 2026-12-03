@@ -1,0 +1,37 @@
+{
+  "name": "@bang404/issue-relay",
+  "version": "0.1.0",
+  "description": "GitHub and Gitee issue scheduling and verified pull request delivery for Codex",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/BANG404/IssueRelay.git"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "os": [
+    "linux"
+  ],
+  "bin": {
+    "issue-relay": "dist/issue-relay.js"
+  },
+  "files": [
+    "dist",
+    "examples",
+    "README.zh-CN.md"
+  ],
+  "scripts": {
+    "test": "node --test src/*.test.ts",
+    "build": "node scripts/build.mjs",
+    "prepack": "npm run build",
+    "package:verify": "bash scripts/verify-package.sh"
+  },
+  "dependencies": {
+    "ws": "8.23.1"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3"
+  }
+}
