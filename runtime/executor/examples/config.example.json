@@ -1,0 +1,19 @@
+{
+  "repositoryPath": "/path/to/project-checkout",
+  "stateDirectory": "/path/to/private/issue-relay-state",
+  "provider": "gitee",
+  "upstream": "example-org/example-project",
+  "fork": "example-fork/example-project",
+  "upstreamRemote": "origin",
+  "forkRemote": "contributor",
+  "baseBranch": "main",
+  "label": "issue-relay",
+  "intervalSeconds": 60,
+  "jobTimeoutSeconds": 7200,
+  "maxConcurrentJobs": 3,
+  "giteeBin": "gitee",
+  "sharedDaemonSocket": "/path/to/app-server-control.sock",
+  "commentWakeRules": [{ "command": "/issue-relay" }],
+  "trustedReplyUsers": [],
+  "onVerifiedDelivery": "leave-open"
+}

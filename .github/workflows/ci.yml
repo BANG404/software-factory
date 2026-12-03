@@ -74,3 +74,22 @@ jobs:
             sleep 1
           done
           exit 1
+
+  automation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: 24.18.0
+      - name: Test scheduled review
+        run: python3 -B -m unittest discover -s runtime/review -p 'test_*.py'
+      - name: Test and build the integrated executor
+        working-directory: runtime/executor
+        run: |
+          npm ci --ignore-scripts
+          npm test
+          npm run build

@@ -1,0 +1,8 @@
+[Unit]
+Description=Watch for Software Factory scheduled review requests
+
+[Path]
+PathExistsGlob=%h/.local/state/software-factory/review-queue/pending/review-*.json
+
+[Install]
+WantedBy=default.target
