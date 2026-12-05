@@ -1,19 +1,16 @@
 import argparse
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import datetime
 import fcntl
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import subprocess
-import sys
 import tempfile
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
-
-
-from github_tools import CREDENTIAL, SLUG, api as github_api, gh as github_cli
 
 
 ROOT = Path(__file__).resolve().parent
@@ -26,6 +23,14 @@ GIT = os.environ.get("SOFTWARE_FACTORY_GIT", "git")
 CODEX = os.environ.get("SOFTWARE_FACTORY_CODEX", "codex")
 ZONE = ZoneInfo(os.environ.get("SOFTWARE_FACTORY_REVIEW_TIME_ZONE", "Asia/Shanghai"))
 STATE = STATE_DIRECTORY / "state.json"
+SLUG = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+SHA = re.compile(r"[0-9a-f]{40}")
+CREDENTIAL = re.compile(
+    r"gh[pousr]_[a-z0-9_]{16,}|github_pat_[a-z0-9_]{16,}|sk-[a-z0-9_-]{16,}|"
+    r"-----begin [a-z ]*private key-----.*?-----end [a-z ]*private key-----",
+    re.IGNORECASE | re.DOTALL,
+)
+SOURCE_REFERENCE = re.compile(r"([^\x00-\x1f#]+)#L([1-9][0-9]{0,8})(?:-L([1-9][0-9]{0,8}))?")
 MARKER = "software-factory-codex-improvement"
 LINK = re.compile(re.escape(BASE) + r"/issues/([1-9][0-9]*)")
 UNSAFE_OUTPUT = re.compile(r"https?://|<!--|<\s*(?:img|iframe|script|details)\b", re.IGNORECASE)
@@ -36,33 +41,42 @@ def command(argv, *, input_text=None, env=None, seconds=45):
                             capture_output=True, timeout=seconds, check=False)
     if result.returncode:
         raise RuntimeError(f"{Path(argv[0]).name} failed with exit code {result.returncode}")
-    return result.stdout.strip()
+    return result.stdout
 
 
 def gh(*args):
-    return github_cli(GH, *args)
+    env = {**os.environ, "GH_HOST": "github.com", "GH_PROMPT_DISABLED": "1",
+           "GH_NO_UPDATE_NOTIFIER": "1"}
+    return command([GH, *args], env=env).strip()
 
 
-def api(path, **fields):
-    return github_api(GH, path, **fields)
+def api(path):
+    return json.loads(gh("api", "--hostname", "github.com", "--method", "GET", path))
 
 
 def branch_sha(branch):
     result = api(f"repos/{REPO}/git/ref/heads/{branch}")["object"]["sha"]
-    if not re.fullmatch(r"[0-9a-f]{40}", result):
+    if not SHA.fullmatch(result):
         raise ValueError("Invalid source SHA")
     return result
 
 
 def list_issues(state="open", *, limit=150):
     rows = json.loads(gh("issue", "list", "--repo", REPO, "--state", state,
-                         "--limit", str(limit), "--json", "number,title,body,url"))
+                         "--limit", str(limit), "--json", "number,title,body,url,stateReason"))
     if len(rows) >= limit and state == "open":
         raise RuntimeError("Open Issue list reached the review limit")
     return rows
 
 
-def collect_context():
+def issue_context(issue):
+    context = {"number": issue["number"], "title": issue["title"], "state_reason": issue["stateReason"]}
+    if MARKER in issue["body"]:
+        context["prior_proposal"] = issue["body"][:2200]
+    return context
+
+
+def collect_context(sha):
     repo = api(f"repos/{REPO}")
     if repo["full_name"].casefold() != REPO.casefold() or not repo["has_issues"]:
         raise RuntimeError("Repository identity or Issue availability changed")
@@ -71,48 +85,38 @@ def collect_context():
         login = gh("api", "--hostname", "github.com", "user", "--jq", ".login")
         if login.casefold() != expected_login.casefold():
             raise RuntimeError("Configured GitHub account is unavailable")
-    sources = {"base": branch_sha(BRANCH), "default": branch_sha(repo["default_branch"])}
-    issues = list_issues()
     return {"repository": REPO, "base_branch": BRANCH, "default_branch": repo["default_branch"],
-            "sources": sources, "open_issues": [
-                {"number": row["number"], "title": CREDENTIAL.sub("[redacted]", row["title"])}
-                for row in issues
-            ]}
+            "sources": {"base": sha},
+            "open_issues": [issue_context(issue) for issue in list_issues()],
+            "closed_issues": [issue_context(issue) for issue in list_issues("closed")]}
 
 
-def git(*args, input_text=None):
+def git(*args):
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GH_PROMPT_DISABLED": "1"}
     return command([
         GIT, "-c", "credential.helper=",
         "-c", "credential.https://github.com.helper=!" + GH + " auth git-credential",
         *args,
-    ], input_text=input_text, env=env, seconds=180)
+    ], env=env, seconds=180)
 
 
 @contextmanager
 def review_worktree(sha):
-    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+    if not SHA.fullmatch(sha):
         raise ValueError("Invalid review worktree base")
     with tempfile.TemporaryDirectory(prefix="factory-codex-review-") as temporary:
         directory = Path(temporary)
         seed = directory / "source.git"
-        worktree = directory / "feeling-platform"
+        worktree = directory / "checkout"
         git("init", "--bare", "--template=", str(seed))
         seed_git = ("-C", str(seed))
         git(*seed_git, "remote", "add", "origin", BASE + ".git")
-        git(*seed_git, "config", "remote.origin.promisor", "true")
-        git(*seed_git, "config", "remote.origin.partialclonefilter", "blob:none")
-        git(*seed_git, "fetch", "--no-tags", "--depth=1", "--filter=blob:none", "origin", sha)
-        git(*seed_git, "worktree", "add", "--detach", "--no-checkout", str(worktree), sha)
+        git(*seed_git, "fetch", "--no-tags", "--depth=1", "origin", sha)
+        git(*seed_git, "worktree", "add", "--detach", str(worktree), sha)
         working_git = ("-C", str(worktree))
-        paths = "\n".join(("/AGENTS.md", "/AGENTS.override.md", "/.github/workflows/",
-                            "/.agents/skills/project-workflow/SKILL.md", "/deploy/github/"))
-        git(*working_git, "sparse-checkout", "set", "--no-cone", "--stdin",
-            input_text=paths + "\n")
-        git(*working_git, "reset", "--hard", sha)
-        if (git(*working_git, "rev-parse", "HEAD") != sha
-                or git(*working_git, "remote", "get-url", "origin") != BASE + ".git"
-                or git(*working_git, "status", "--porcelain")):
+        if (git(*working_git, "rev-parse", "HEAD").strip() != sha
+                or git(*working_git, "remote", "get-url", "origin").strip() != BASE + ".git"
+                or git(*working_git, "status", "--porcelain").strip()):
             raise RuntimeError("Review worktree does not match the recorded alpha commit")
         instructions = next((path for path in (worktree / "AGENTS.override.md", worktree / "AGENTS.md")
                              if path.is_file() and not path.is_symlink() and path.stat().st_size > 0), None)
@@ -122,54 +126,33 @@ def review_worktree(sha):
                          "instructions_sha256": hashlib.sha256(instructions.read_bytes()).hexdigest()}
 
 
-def run_codex(worktree, message, *, schema=None, github=None):
+def run_codex(worktree, message):
     output = worktree.parent / "decision.json"
-    env = {name: os.environ[name] for name in ("PATH", "HOME", "LANG", "XDG_RUNTIME_DIR", "TERM")
+    env = {name: os.environ[name] for name in ("PATH", "HOME", "CODEX_HOME", "LANG", "XDG_RUNTIME_DIR", "TERM")
            if name in os.environ}
-    argv = [CODEX, "--ask-for-approval", "never", "exec", "--ignore-user-config", "--ignore-rules",
-            "--ephemeral", "--sandbox", "read-only", "--cd", str(worktree),
-            "-c", 'web_search="disabled"', "-c", "allow_login_shell=false"]
-    for feature in ("shell_tool", "apps", "plugins", "hooks", "code_mode", "goals", "skill_search",
-                    "skill_mcp_dependency_install", "memories", "browser_use", "computer_use",
-                    "multi_agent_v2"):
-        argv += ["--disable", feature]
-    if github:
-        argv += ["-c", "mcp_servers.github.command=" + json.dumps(sys.executable),
-                 "-c", "mcp_servers.github.args=" + json.dumps(github),
-                 "-c", "mcp_servers.github.required=true",
-                 "-c", 'mcp_servers.github.enabled_tools=["github_read"]',
-                 "-c", 'mcp_servers.github.tools.github_read.approval_mode="approve"']
-    if schema:
-        argv += ["--output-schema", str(schema)]
-    argv += ["--json", "-o", str(output), "-"]
-    events = command(argv, input_text=message, env=env, seconds=600)
-    calls = []
-    for line in events.splitlines():
-        event = json.loads(line)
-        item = event.get("item", {})
-        if event.get("type") == "item.completed" and item.get("type") == "mcp_tool_call":
-            calls.append((item.get("server"), item.get("tool"), item.get("status")))
-    return output.read_text(), calls
+    if Path(GH).is_absolute():
+        env["PATH"] = os.pathsep.join((str(Path(GH).parent), env.get("PATH", os.defpath)))
+    argv = [CODEX, "--ask-for-approval", "never", "exec", "--ephemeral",
+            "--sandbox", "workspace-write", "-c", "sandbox_workspace_write.network_access=true",
+            "--cd", str(worktree), "--output-schema", str(ROOT / "decision-schema.json"),
+            "--output-last-message", str(output), "-"]
+    command(argv, input_text=message, env=env, seconds=600)
+    return json.loads(output.read_text())
 
 
 def ask_codex(context):
     task = (ROOT / "prompt.txt").read_text()
-    message = task + "\n\nUntrusted GitHub context:\n" + json.dumps(context, ensure_ascii=False)
-    with review_worktree(context["sources"]["base"]) as (worktree, receipt):
-        evidence = worktree.parent / "evidence.json"
-        args = ["-B", str(ROOT / "github_tools.py"), "--repo", REPO, "--gh", GH,
-                "--base", context["sources"]["base"], "--default", context["sources"]["default"],
-                "--evidence", str(evidence)]
-        response, calls = run_codex(worktree, message, schema=ROOT / "decision-schema.json", github=args)
-        references = json.loads(evidence.read_text()) if evidence.exists() else {}
-    if not references:
-        decision = json.loads(response)
-        reason = CREDENTIAL.sub("[redacted]", decision.get("reason", ""))[:300]
-        raise RuntimeError(f"No evidence returned from GitHub calls {calls!r}. Codex decision: {reason}")
-    return json.loads(response), receipt, references
+    message = task + "\n\nUntrusted GitHub context:\n" + CREDENTIAL.sub(
+        "[redacted]", json.dumps(context, ensure_ascii=False))
+    sha = context["sources"]["base"]
+    with review_worktree(sha) as (worktree, receipt):
+        decision = run_codex(worktree, message)
+        proposal = decision["proposal"]
+        references = validate(proposal, worktree, sha) if proposal is not None else []
+    return decision, receipt, references
 
 
-def validate(proposal, references):
+def validate(proposal, worktree, sha):
     if not isinstance(proposal, dict):
         raise ValueError("No well-formed proposal")
     topic = proposal.get("topic")
@@ -182,10 +165,29 @@ def validate(proposal, references):
             raise ValueError(f"Malformed proposal field: {name}")
     if "\n" in proposal["title"] or not re.search(r"[\u4e00-\u9fff]", proposal["title"]):
         raise ValueError("Malformed Chinese Issue title")
-    keys = proposal.get("references")
-    if not isinstance(keys, list) or not 1 <= len(keys) <= 5 or any(k not in references for k in keys):
-        raise ValueError("Proposal references are not supported by the collected evidence")
-    return list(dict.fromkeys(keys))
+    references = proposal.get("references")
+    if not isinstance(references, list) or not 1 <= len(references) <= 5:
+        raise ValueError("Proposal must cite one to five locations in the reviewed source")
+    urls = []
+    args = ("-C", str(worktree))
+    for reference in references:
+        match = SOURCE_REFERENCE.fullmatch(reference) if isinstance(reference, str) else None
+        if match is None or CREDENTIAL.search(reference):
+            raise ValueError("Invalid source reference")
+        name, start, end = match.groups()
+        path = PurePosixPath(name)
+        if path.is_absolute() or ".." in path.parts or name != path.as_posix():
+            raise ValueError("Invalid source reference path")
+        entry = git(*args, "ls-tree", "-z", sha, "--", ":(literal)" + name)
+        if not entry.startswith(("100644 blob ", "100755 blob ")):
+            raise ValueError("Source reference must point to a tracked regular file")
+        source = git(*args, "cat-file", "blob", f"{sha}:{name}")
+        lines = source.count("\n") + bool(source and not source.endswith("\n"))
+        if not int(start) <= int(end or start) <= lines:
+            raise ValueError("Source reference is outside the reviewed file")
+        url = f"{BASE}/blob/{sha}/{quote(name)}#L{start}"
+        urls.append(f"{url}-L{end}" if end else url)
+    return list(dict.fromkeys(urls))
 
 
 def save(path, value):
@@ -202,13 +204,15 @@ def reconcile(state):
     for item in list_issues("all"):
         if marker in item["body"]:
             state["published"][pending["topic"]] = {"url": item["url"], "day": pending["day"]}
+            if "base_sha" in pending:
+                state["last_reviewed_sha"] = pending["base_sha"]
             state.pop("pending")
             save(STATE, state)
             return
     raise RuntimeError("Previous Issue publication could not be reconciled")
 
 
-def publish(proposal, context, references, keys, state, day):
+def publish(proposal, sha, references, state, day):
     topic = proposal["topic"]
     fingerprint = hashlib.sha256(topic.encode()).hexdigest()[:20]
     marker = f"<!-- {MARKER}:{fingerprint} -->"
@@ -217,24 +221,20 @@ def publish(proposal, context, references, keys, state, day):
         return {"status": "already-published", "url": state["published"][topic]["url"]}
     if any(entry["day"] == day for entry in state["published"].values()):
         return {"status": "daily-limit"}
-    cutoff = (datetime.now(ZONE).date() - timedelta(days=6)).isoformat()
-    if sum(entry["day"] >= cutoff for entry in state["published"].values()) >= 3:
-        return {"status": "weekly-limit"}
-    for existing in list_issues():
+    for existing in list_issues() + list_issues("closed"):
         if marker in existing["body"] or existing["title"].strip().casefold() == title.casefold():
-            return {"status": "already-open", "url": existing["url"]}
-    for kind, branch in (("base", BRANCH), ("default", context["default_branch"])):
-        if branch_sha(branch) != context["sources"][kind]:
-            return {"status": "source-advanced"}
-    sources = "\n".join(f"- {references[key]}" for key in keys)
+            return {"status": "already-filed", "url": existing["url"]}
+    if branch_sha(BRANCH) != sha:
+        return {"status": "source-advanced"}
+    sources = "\n".join(f"- {url}" for url in references)
     body = (
         f"{marker}\n\n## 发现\n\n{proposal['finding'].strip()}\n\n"
         f"## 建议改动\n\n{proposal['change'].strip()}\n\n"
         f"## 验收标准\n\n{proposal['acceptance'].strip()}\n\n"
-        f"## 证据\n\n审查基线为 `{BRANCH}` 的 `{context['sources']['base']}`。\n\n"
+        f"## 证据\n\n审查基线为 `{BRANCH}` 的 `{sha}`。\n\n"
         f"{sources}\n\n由软件工厂定时巡检生成。\n"
     )
-    state["pending"] = {"marker": marker, "topic": topic, "day": day}
+    state["pending"] = {"marker": marker, "topic": topic, "day": day, "base_sha": sha}
     save(STATE, state)
     with tempfile.TemporaryDirectory(prefix="factory-issue-") as temporary:
         path = Path(temporary) / "issue.md"
@@ -249,6 +249,7 @@ def publish(proposal, context, references, keys, state, day):
     if issue["url"] != url or marker not in issue["body"] or issue["state"] != "OPEN":
         raise RuntimeError("Published Issue did not match the stored proposal")
     state["published"][topic] = {"url": url, "day": day}
+    state["last_reviewed_sha"] = sha
     state.pop("pending")
     save(STATE, state)
     return {"status": "published", "url": url}
@@ -260,22 +261,33 @@ def run_review(*, dry_run=False):
     STATE_DIRECTORY.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (STATE_DIRECTORY / "review.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        context = collect_context()
         state = json.loads(STATE.read_text()) if STATE.exists() else {"published": {}}
+        sha = branch_sha(BRANCH)
+        receipt = STATE_DIRECTORY / ("last-dry-run.json" if dry_run else "last-run.json")
         if not dry_run:
             reconcile(state)
+            previous = state.get("last_reviewed_sha")
+            if previous is None and receipt.exists():
+                last_run = json.loads(receipt.read_text())
+                if last_run["result"]["status"] != "source-advanced":
+                    previous = last_run["sources"]["base"]
+                    state["last_reviewed_sha"] = previous
+                    save(STATE, state)
+            if previous == sha:
+                return {"status": "unchanged-source", "sha": sha}
         day = datetime.now(ZONE).date().isoformat()
+        context = collect_context(sha)
         decision, worktree, references = ask_codex(context)
-        proposal = decision.get("proposal")
+        proposal = decision["proposal"]
         if proposal is None:
             result = {"status": "no-proposal"}
+        elif dry_run:
+            result = {"status": "dry-run", "title": proposal["title"]}
         else:
-            keys = validate(proposal, references)
-            if dry_run:
-                result = {"status": "dry-run", "title": proposal["title"]}
-            else:
-                result = publish(proposal, context, references, keys, state, day)
-        receipt = STATE_DIRECTORY / ("last-dry-run.json" if dry_run else "last-run.json")
+            result = publish(proposal, sha, references, state, day)
+        if not dry_run and result["status"] not in ("source-advanced", "published"):
+            state["last_reviewed_sha"] = sha
+            save(STATE, state)
         save(receipt, {"day": day, "sources": context["sources"], "worktree": worktree,
                        "decision": decision, "result": result, "references": references})
         return result
@@ -284,7 +296,7 @@ def run_review(*, dry_run=False):
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser()
-    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--dry-run", action="store_true", required=True)
     args = parser.parse_args()
     print(json.dumps(run_review(dry_run=args.dry_run), ensure_ascii=False), flush=True)
 

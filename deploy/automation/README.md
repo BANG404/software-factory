@@ -5,12 +5,20 @@ release. The Kubernetes CronJob enqueues a repository review directly. The
 integrated executor selects authorized issues and resume comments, starts the
 Codex worktree tasks, and validates and delivers their pull requests.
 
-Both entry points use GitHub CLI credentials for the configured repository.
-The unattended review turn uses a dedicated read-only GitHub tool that calls
-`gh`. Codex selects the reads and returns a proposed issue or no proposal.
-The publisher verifies the cited evidence, current refs, duplicate marker,
-and publication limits before it calls `gh issue create`. Creating an
-improvement issue does not grant fix authorization.
+Both entry points use GitHub CLI credentials. At each daily review slot, the
+host compares the configured base branch head with the last successfully
+reviewed commit. An unchanged head completes the slot without starting Codex.
+The first run can inherit the last successful SHA from an existing receipt.
+Operational failures leave the SHA eligible for the next daily slot.
+
+When the head changes, Codex uses its normal tools in a writable, temporary
+checkout of the complete pinned source. It can run project checks and inspect
+GitHub. The review prioritizes product and application improvements and uses
+both open and closed issues to avoid repeating existing proposals. Codex returns
+at most one proposal or no proposal. The publisher validates source locations
+against the pinned commit, rechecks the base branch tip and duplicates, and
+limits publication to one Issue per day. Creating an improvement issue does not
+grant fix authorization.
 
 ## Build and configure
 
