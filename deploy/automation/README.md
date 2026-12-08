@@ -45,6 +45,19 @@ Set `SOFTWARE_FACTORY_GITHUB_LOGIN` to pin the expected GitHub account and
 `SOFTWARE_FACTORY_GH` or `SOFTWARE_FACTORY_CODEX` if either binary is outside
 the service PATH. The default time zone is `Asia/Shanghai`. If changed, update
 the CronJobs and `SOFTWARE_FACTORY_REVIEW_TIME_ZONE`.
+
+Set `SOFTWARE_FACTORY_CODEX_PROFILE` to a Codex profile name to select the
+model, reasoning effort, and service tier for all three reviews. Codex loads
+the corresponding `<name>.config.toml` from its configuration directory.
+To run GPT-6.2 Sol at Ultra reasoning and Standard speed, set these profile
+values:
+
+```toml
+model = "gpt-6.2-sol"
+model_reasoning_effort = "ultra"
+service_tier = "default"
+```
+
 Set `SOFTWARE_FACTORY_CODEX_PROJECT_DIR` to the local checkout of the configured
 repository to include Codex workflow signals in the 02:40 review. The host
 samples up to 12 recent project chats through the local Codex App Server.

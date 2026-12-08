@@ -23,6 +23,7 @@ BASE = f"https://github.com/{REPO}"
 GH = os.environ.get("SOFTWARE_FACTORY_GH", "gh")
 GIT = os.environ.get("SOFTWARE_FACTORY_GIT", "git")
 CODEX = os.environ.get("SOFTWARE_FACTORY_CODEX", "codex")
+CODEX_PROFILE = os.environ.get("SOFTWARE_FACTORY_CODEX_PROFILE")
 CODEX_PROJECT = os.environ.get("SOFTWARE_FACTORY_CODEX_PROJECT_DIR")
 ZONE = ZoneInfo(os.environ.get("SOFTWARE_FACTORY_REVIEW_TIME_ZONE", "Asia/Shanghai"))
 STATE = STATE_DIRECTORY / "state.json"
@@ -161,7 +162,10 @@ def run_codex(worktree, message):
     argv = [CODEX, "--ask-for-approval", "never", "exec", "--ephemeral",
             "--sandbox", "workspace-write", "-c", "sandbox_workspace_write.network_access=true",
             "--cd", str(worktree), "--output-schema", str(ROOT / "decision-schema.json"),
-            "--output-last-message", str(output), "-"]
+            "--output-last-message", str(output)]
+    if CODEX_PROFILE:
+        argv.extend(("--profile", CODEX_PROFILE))
+    argv.append("-")
     command(argv, input_text=message, env=env, seconds=600)
     return json.loads(output.read_text())
 

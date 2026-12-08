@@ -12,6 +12,22 @@ from workflow_history import collect_workflow_history, recent_project_chats, wor
 
 
 class ReviewAutomationTest(unittest.TestCase):
+    def test_review_exec_uses_the_shared_codex_profile_when_configured(self):
+        decision = {"observation": "Profile check", "proposal": None}
+        with tempfile.TemporaryDirectory() as directory:
+            worktree = Path(directory) / "checkout"
+            review.save(worktree.parent / "decision.json", decision)
+            for profile in ("software-factory-review", None):
+                with (self.subTest(profile=profile), patch.object(review, "CODEX_PROFILE", profile),
+                      patch.object(review, "command") as command):
+                    self.assertEqual(review.run_codex(worktree, "Review fixture"), decision)
+                    argv, = command.call_args.args
+                    if profile:
+                        self.assertEqual(argv[-3:], ["--profile", profile, "-"])
+                    else:
+                        self.assertNotIn("--profile", argv)
+                    self.assertEqual(command.call_args.kwargs["input_text"], "Review fixture")
+
     def test_history_context_is_included_only_in_the_workflow_review(self):
         repo = {"full_name": "example/project", "has_issues": True, "default_branch": "main"}
         aggregate = {"status": "available", "chats_sampled": 3,
