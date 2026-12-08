@@ -12,6 +12,8 @@ import tempfile
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
+from workflow_history import collect_workflow_history
+
 
 ROOT = Path(__file__).resolve().parent
 STATE_DIRECTORY = Path(os.environ.get("SOFTWARE_FACTORY_REVIEW_STATE", ROOT / "data"))
@@ -21,6 +23,7 @@ BASE = f"https://github.com/{REPO}"
 GH = os.environ.get("SOFTWARE_FACTORY_GH", "gh")
 GIT = os.environ.get("SOFTWARE_FACTORY_GIT", "git")
 CODEX = os.environ.get("SOFTWARE_FACTORY_CODEX", "codex")
+CODEX_PROJECT = os.environ.get("SOFTWARE_FACTORY_CODEX_PROJECT_DIR")
 ZONE = ZoneInfo(os.environ.get("SOFTWARE_FACTORY_REVIEW_TIME_ZONE", "Asia/Shanghai"))
 STATE = STATE_DIRECTORY / "state.json"
 SLUG = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
@@ -36,7 +39,7 @@ REVIEW_LABEL = "software-factory-review"
 PUBLICATION_LABELS = ("enhancement", REVIEW_LABEL)
 CHECKS = {
     "product": "产品与代码",
-    "skills-docs": "Skill 与文档",
+    "skills-docs": "Skill、文档与工作流",
     "tests": "测试与 CI",
 }
 LINK = re.compile(re.escape(BASE) + r"/issues/([1-9][0-9]*)")
@@ -109,6 +112,8 @@ def collect_context(sha, check):
                "closed_issues": [issue_context(issue) for issue in list_issues("closed")]}
     if check == "tests":
         context["actions_at_base"] = test_run_context(sha)
+    elif check == "skills-docs":
+        context["workflow_history"] = collect_workflow_history(CODEX, CODEX_PROJECT, REPO, git)
     return context
 
 
@@ -320,8 +325,11 @@ def run_review(*, check="product", dry_run=False):
         if check == "product" and not dry_run and result["status"] not in ("source-advanced", "published"):
             state["last_reviewed_sha"] = sha
             save(STATE, state)
-        save(receipt, {"day": day, "check": check, "sources": context["sources"], "worktree": worktree,
-                       "decision": decision, "result": result, "references": references})
+        record = {"day": day, "check": check, "sources": context["sources"], "worktree": worktree,
+                  "decision": decision, "result": result, "references": references}
+        if "workflow_history" in context:
+            record["workflow_history"] = context["workflow_history"]
+        save(receipt, record)
         return result
 
 

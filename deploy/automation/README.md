@@ -12,7 +12,7 @@ checkout pinned to that commit. The default schedule uses Asia/Shanghai.
 | Time | Review |
 | --- | --- |
 | 02:00 | Product and application code |
-| 02:40 | Skills and documentation |
+| 02:40 | Skills, documentation, and development workflow |
 | 05:00 | Tests and CI |
 
 Each review records the evidence it checked in its local receipt. The same
@@ -45,6 +45,12 @@ Set `SOFTWARE_FACTORY_GITHUB_LOGIN` to pin the expected GitHub account and
 `SOFTWARE_FACTORY_GH` or `SOFTWARE_FACTORY_CODEX` if either binary is outside
 the service PATH. The default time zone is `Asia/Shanghai`. If changed, update
 the CronJobs and `SOFTWARE_FACTORY_REVIEW_TIME_ZONE`.
+Set `SOFTWARE_FACTORY_CODEX_PROJECT_DIR` to the local checkout of the configured
+repository to include Codex workflow signals in the 02:40 review. The host
+samples up to 12 recent project chats through the local Codex App Server.
+It checks exact working directories and GitHub origins, and passes only
+aggregate counts of recurring workflow topics to the reviewer. The reviewer
+verifies any finding in the repository before proposing an Issue.
 Create the `software-factory-review` and `enhancement` labels in the target
 repository before enabling publication. The publisher adds both to review
 Issues. Fix authorization is granted separately through the executor label.

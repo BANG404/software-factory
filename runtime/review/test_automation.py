@@ -8,9 +8,58 @@ from zoneinfo import ZoneInfo
 
 import review
 from review_queue import enqueue, run_pending
+from workflow_history import collect_workflow_history, recent_project_chats, workflow_areas
 
 
 class ReviewAutomationTest(unittest.TestCase):
+    def test_history_context_is_included_only_in_the_workflow_review(self):
+        repo = {"full_name": "example/project", "has_issues": True, "default_branch": "main"}
+        aggregate = {"status": "available", "chats_sampled": 3,
+                     "signals": {"ci_wait_and_retry": {"chats": 2, "friction_chats": 1}}}
+        with (patch.multiple(review, REPO="example/project", CODEX_PROJECT="/checkout"),
+              patch.dict(review.os.environ, {"SOFTWARE_FACTORY_GITHUB_LOGIN": ""}),
+              patch.object(review, "api", return_value=repo),
+              patch.object(review, "list_issues", return_value=[]),
+              patch.object(review, "collect_workflow_history", return_value=aggregate) as history):
+            self.assertEqual(review.collect_context("a" * 40, "skills-docs")["workflow_history"], aggregate)
+            self.assertNotIn("workflow_history", review.collect_context("a" * 40, "product"))
+            history.assert_called_once_with(review.CODEX, "/checkout", "example/project", review.git)
+
+    def test_history_restricts_chats_to_the_named_repository_and_worktrees(self):
+        chat = {"id": "ok", "cwd": "/project/worktree", "updatedAt": 100,
+                "gitInfo": {"originUrl": "git@github.com:example/project.git"}}
+        threads = [
+            chat, {**chat, "cwd": "/project/worktree-other"},
+            {**chat, "gitInfo": {"originUrl": "https://github.com/example/project-other"}},
+            {**chat, "gitInfo": {}}, {**chat, "updatedAt": 49},
+            {**chat, "ephemeral": True}, {**chat, "forkedFromId": "ok"},
+        ]
+        self.assertEqual(recent_project_chats(threads, ["/project/worktree"], "example/project", 50), [chat])
+        with patch("workflow_history.read_history") as app_server:
+            self.assertEqual(collect_workflow_history("codex", None, "example/project", None),
+                             {"status": "disabled"})
+            self.assertEqual(
+                collect_workflow_history("codex", "/project/worktree", "example/project",
+                                         lambda *args: "https://github.com/example/project-other"),
+                {"status": "unavailable"},
+            )
+            app_server.assert_not_called()
+
+    def test_history_extracts_only_fixed_workflow_areas_from_completed_user_turns(self):
+        user = {"type": "userMessage", "content": [{"type": "text", "text": "CI 重复失败，PR 等待合并"}]}
+        assistant = {"type": "agentMessage", "content": [{"type": "text", "text": "worktree 手工准备"}]}
+        draft = {"type": "userMessage", "content": [{"type": "text", "text": "测试验收失败"}]}
+        completed = {"status": "completed", "items": [user, user, assistant]}
+        interrupted = {"status": "interrupted", "items": [draft]}
+        areas, friction = workflow_areas([completed, interrupted])
+        self.assertEqual(areas, {"ci_wait_and_retry", "issue_and_pr_handoff"})
+        self.assertEqual(friction, areas)
+        self.assertEqual(
+            workflow_areas([{"status": "completed", "items": [
+                {"type": "userMessage", "content": [{"type": "text", "text": "查看测试与验收"}]},
+            ]}]), ({"verification_and_evidence"}, set()),
+        )
+
     def test_each_review_in_the_same_shanghai_day_is_queued_once(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
