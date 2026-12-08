@@ -4,11 +4,25 @@
     "reason": {
       "type": "string"
     },
+    "checks": {
+      "type": "object",
+      "properties": {
+        "product": { "type": "string" },
+        "skills_and_docs": { "type": "string" },
+        "tests": { "type": "string" }
+      },
+      "required": ["product", "skills_and_docs", "tests"],
+      "additionalProperties": false
+    },
     "proposal": {
       "anyOf": [
         {
           "type": "object",
           "properties": {
+            "category": {
+              "type": "string",
+              "enum": ["product", "skills_and_docs", "tests"]
+            },
             "topic": {
               "type": "string"
             },
@@ -32,6 +46,7 @@
             }
           },
           "required": [
+            "category",
             "topic",
             "title",
             "finding",
@@ -49,6 +64,7 @@
   },
   "required": [
     "reason",
+    "checks",
     "proposal"
   ],
   "additionalProperties": false

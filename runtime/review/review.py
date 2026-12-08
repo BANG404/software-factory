@@ -32,6 +32,13 @@ CREDENTIAL = re.compile(
 )
 SOURCE_REFERENCE = re.compile(r"([^\x00-\x1f#]+)#L([1-9][0-9]{0,8})(?:-L([1-9][0-9]{0,8}))?")
 MARKER = "software-factory-codex-improvement"
+REVIEW_LABEL = "software-factory-review"
+PUBLICATION_LABELS = ("enhancement", REVIEW_LABEL)
+CHECKS = {
+    "product": "产品与代码",
+    "skills_and_docs": "Skill 与文档",
+    "tests": "测试与 CI",
+}
 LINK = re.compile(re.escape(BASE) + r"/issues/([1-9][0-9]*)")
 UNSAFE_OUTPUT = re.compile(r"https?://|<!--|<\s*(?:img|iframe|script|details)\b", re.IGNORECASE)
 
@@ -63,7 +70,7 @@ def branch_sha(branch):
 
 def list_issues(state="open", *, limit=150):
     rows = json.loads(gh("issue", "list", "--repo", REPO, "--state", state,
-                         "--limit", str(limit), "--json", "number,title,body,url,stateReason"))
+                         "--limit", str(limit), "--json", "number,title,body,url,stateReason,labels"))
     if len(rows) >= limit and state == "open":
         raise RuntimeError("Open Issue list reached the review limit")
     return rows
@@ -74,6 +81,17 @@ def issue_context(issue):
     if MARKER in issue["body"]:
         context["prior_proposal"] = issue["body"][:2200]
     return context
+
+
+def test_run_context(sha):
+    try:
+        result = api(f"repos/{REPO}/actions/runs?branch={quote(BRANCH, safe='')}&head_sha={sha}&per_page=30")
+    except RuntimeError:
+        return {"status": "unavailable", "runs": []}
+    fields = ("id", "name", "path", "event", "head_sha", "status", "conclusion", "run_attempt", "updated_at")
+    return {"status": "available", "runs": [
+        {key: run.get(key) for key in fields} for run in result["workflow_runs"] if run["head_sha"] == sha
+    ]}
 
 
 def collect_context(sha):
@@ -87,6 +105,7 @@ def collect_context(sha):
             raise RuntimeError("Configured GitHub account is unavailable")
     return {"repository": REPO, "base_branch": BRANCH, "default_branch": repo["default_branch"],
             "sources": {"base": sha},
+            "actions_at_base": test_run_context(sha),
             "open_issues": [issue_context(issue) for issue in list_issues()],
             "closed_issues": [issue_context(issue) for issue in list_issues("closed")]}
 
@@ -147,6 +166,10 @@ def ask_codex(context):
     sha = context["sources"]["base"]
     with review_worktree(sha) as (worktree, receipt):
         decision = run_codex(worktree, message)
+        checks = decision["checks"]
+        if (not isinstance(checks, dict) or checks.keys() != CHECKS.keys()
+                or any(not isinstance(note, str) or not note.strip() or len(note) > 400 for note in checks.values())):
+            raise ValueError("Review must record bounded observations for each check")
         proposal = decision["proposal"]
         references = validate(proposal, worktree, sha) if proposal is not None else []
     return decision, receipt, references
@@ -155,6 +178,8 @@ def ask_codex(context):
 def validate(proposal, worktree, sha):
     if not isinstance(proposal, dict):
         raise ValueError("No well-formed proposal")
+    if proposal.get("category") not in CHECKS:
+        raise ValueError("Invalid proposal category")
     topic = proposal.get("topic")
     if not isinstance(topic, str) or not re.fullmatch(r"[a-z0-9-]{8,72}", topic):
         raise ValueError("Malformed proposal topic")
@@ -203,6 +228,8 @@ def reconcile(state):
     marker = pending["marker"]
     for item in list_issues("all"):
         if marker in item["body"]:
+            if not has_labels(item, pending.get("labels", [])):
+                raise RuntimeError("The previously published review Issue is missing a required label")
             state["published"][pending["topic"]] = {"url": item["url"], "day": pending["day"]}
             if "base_sha" in pending:
                 state["last_reviewed_sha"] = pending["base_sha"]
@@ -210,6 +237,10 @@ def reconcile(state):
             save(STATE, state)
             return
     raise RuntimeError("Previous Issue publication could not be reconciled")
+
+
+def has_labels(issue, required):
+    return set(required) <= {label["name"] for label in issue.get("labels", [])}
 
 
 def publish(proposal, sha, references, state, day):
@@ -224,29 +255,33 @@ def publish(proposal, sha, references, state, day):
     for existing in list_issues() + list_issues("closed"):
         if marker in existing["body"] or existing["title"].strip().casefold() == title.casefold():
             return {"status": "already-filed", "url": existing["url"]}
+    for label in PUBLICATION_LABELS:
+        api(f"repos/{REPO}/labels/{quote(label, safe='')}")
     if branch_sha(BRANCH) != sha:
         return {"status": "source-advanced"}
     sources = "\n".join(f"- {url}" for url in references)
     body = (
-        f"{marker}\n\n## 发现\n\n{proposal['finding'].strip()}\n\n"
+        f"{marker}\n\n巡检范围为{CHECKS[proposal['category']]}。\n\n## 发现\n\n{proposal['finding'].strip()}\n\n"
         f"## 建议改动\n\n{proposal['change'].strip()}\n\n"
         f"## 验收标准\n\n{proposal['acceptance'].strip()}\n\n"
         f"## 证据\n\n审查基线为 `{BRANCH}` 的 `{sha}`。\n\n"
         f"{sources}\n\n由软件工厂定时巡检生成。\n"
     )
-    state["pending"] = {"marker": marker, "topic": topic, "day": day, "base_sha": sha}
+    state["pending"] = {"marker": marker, "topic": topic, "day": day, "base_sha": sha,
+                        "labels": list(PUBLICATION_LABELS)}
     save(STATE, state)
     with tempfile.TemporaryDirectory(prefix="factory-issue-") as temporary:
         path = Path(temporary) / "issue.md"
         path.write_text(body)
         url = gh("issue", "create", "--repo", REPO, "--title", title, "--body-file", str(path),
-                 "--label", "enhancement")
+                 "--label", ",".join(PUBLICATION_LABELS))
     match = LINK.fullmatch(url)
     if not match:
         raise RuntimeError("GitHub did not return an Issue URL")
     issue = json.loads(gh("issue", "view", match[1], "--repo", REPO,
                           "--json", "url,body,labels,state"))
-    if issue["url"] != url or marker not in issue["body"] or issue["state"] != "OPEN":
+    if (issue["url"] != url or marker not in issue["body"] or issue["state"] != "OPEN"
+            or not has_labels(issue, PUBLICATION_LABELS)):
         raise RuntimeError("Published Issue did not match the stored proposal")
     state["published"][topic] = {"url": url, "day": day}
     state["last_reviewed_sha"] = sha
@@ -266,15 +301,6 @@ def run_review(*, dry_run=False):
         receipt = STATE_DIRECTORY / ("last-dry-run.json" if dry_run else "last-run.json")
         if not dry_run:
             reconcile(state)
-            previous = state.get("last_reviewed_sha")
-            if previous is None and receipt.exists():
-                last_run = json.loads(receipt.read_text())
-                if last_run["result"]["status"] != "source-advanced":
-                    previous = last_run["sources"]["base"]
-                    state["last_reviewed_sha"] = previous
-                    save(STATE, state)
-            if previous == sha:
-                return {"status": "unchanged-source", "sha": sha}
         day = datetime.now(ZONE).date().isoformat()
         context = collect_context(sha)
         decision, worktree, references = ask_codex(context)
