@@ -1,21 +1,25 @@
 # Software Factory automation runtime
 
 The automation runtime runs two task entry points from one Software Factory
-release. The Kubernetes CronJob enqueues a repository review directly. The
+release. Kubernetes CronJobs enqueue repository reviews directly. The
 integrated executor selects authorized issues and resume comments, starts the
 Codex worktree tasks, and validates and delivers their pull requests.
 
 Both entry points use GitHub CLI credentials. Each daily review takes the
 current base branch head from GitHub and runs Codex in a writable, temporary
-checkout pinned to that commit. The review covers product and application code,
-Skills and documentation, and tests and CI. Branch test runs can change
-independently of the source revision, so the same revision is eligible on
-each daily slot. The local review receipt records observations for all checks.
+checkout pinned to that commit. The default schedule uses Asia/Shanghai.
 
-The review uses both open and closed issues to identify existing proposals.
-Codex returns at most one proposal across the checks. The publisher validates
-source locations against the pinned commit, rechecks the branch tip and
-duplicates, and limits publication to one Issue per day.
+| Time | Review |
+| --- | --- |
+| 02:00 | Product and application code |
+| 02:40 | Skills and documentation |
+| 05:00 | Tests and CI |
+
+Each review records the evidence it checked in its local receipt. The same
+revision is eligible each day because evidence can change between runs. Codex
+uses both open and closed issues to identify existing proposals. The publisher
+validates source locations against the pinned commit, rechecks the branch tip
+and duplicates, and limits each review to one Issue per day.
 
 ## Build and configure
 
@@ -40,26 +44,27 @@ in the systemd environment file. Keep state and queue paths outside Git.
 Set `SOFTWARE_FACTORY_GITHUB_LOGIN` to pin the expected GitHub account and
 `SOFTWARE_FACTORY_GH` or `SOFTWARE_FACTORY_CODEX` if either binary is outside
 the service PATH. The default time zone is `Asia/Shanghai`. If changed, update
-both the CronJob and `SOFTWARE_FACTORY_REVIEW_TIME_ZONE`.
+the CronJobs and `SOFTWARE_FACTORY_REVIEW_TIME_ZONE`.
 Create the `software-factory-review` and `enhancement` labels in the target
 repository before enabling publication. The publisher adds both to review
 Issues. Fix authorization is granted separately through the executor label.
 
-Adapt the CronJob example to mount the release and the same host queue
-directory used by the review service. The CronJob only needs Python and
+Adapt the CronJob examples to mount the release and the same host queue
+directory used by the review service. Each CronJob only needs Python and
 write access to that queue. The `.path` unit starts the review service when
-a completed enqueue becomes visible. Requests are unique per local schedule
-date. The host retains separate completed and failed receipts and the
-publication ledger.
+a completed enqueue becomes visible. Requests are unique per review and local
+schedule date. The host retains separate completed and failed receipts and a
+shared publication ledger.
 
 ## Cut over an existing installation
 
 1. Test the bundle and run `python3 -B runtime/review/review.py --dry-run`
    with the real repository credentials and a temporary state directory.
+   Pass `--check skills-docs` or `--check tests` to exercise those reviews.
 2. Deploy the packaged controller at zero replicas. Drain the old controller,
    keep its state, and stop its polling and executor before starting the new
    controller. Read back its queue and sessions before resuming dispatch.
-3. Install the direct CronJob and host queue consumer. Preserve the review
+3. Install the CronJobs and host queue consumer. Preserve the review
    publication ledger when changing its location. Disable the old report
    trigger and audit schedule after verifying direct execution.
 4. Retain the previous release and state for rollback. Stop the active

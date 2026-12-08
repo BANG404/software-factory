@@ -7,11 +7,11 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import review
-from review_queue import enqueue
+from review_queue import enqueue, run_pending
 
 
 class ReviewAutomationTest(unittest.TestCase):
-    def test_same_shanghai_schedule_slot_is_queued_once(self):
+    def test_each_review_in_the_same_shanghai_day_is_queued_once(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             zone = ZoneInfo("Asia/Shanghai")
@@ -24,22 +24,56 @@ class ReviewAutomationTest(unittest.TestCase):
             completed.mkdir()
             pending.rename(completed / pending.name)
             self.assertFalse(enqueue(root, zone, now))
+            for check in ("skills-docs", "tests"):
+                self.assertTrue(enqueue(root, zone, now, check))
+                self.assertFalse(enqueue(root, zone, now, check))
+                pending = root / "pending" / f"review-2026-12-04-{check}.json"
+                self.assertEqual(json.loads(pending.read_text())["check"], check)
 
-    def test_unchanged_head_gets_all_checks_on_next_schedule_slot(self):
+    def test_queue_continues_to_other_reviews_after_failure_and_reads_legacy_requests(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            zone = ZoneInfo("Asia/Shanghai")
+            now = datetime(2026, 12, 3, 18, 0, tzinfo=timezone.utc)
+            enqueue(root, zone, now, "skills-docs")
+            enqueue(root, zone, now, "tests")
+            legacy = root / "pending" / "review-2026-12-04.json"
+            review.save(legacy, {"slot": "2026-12-04", "queued_at": now.isoformat()})
+
+            def check_result(*, check):
+                if check == "skills-docs":
+                    raise RuntimeError("unavailable")
+                return {"status": "no-proposal"}
+
+            with (patch("review_queue.run_review", side_effect=check_result) as run,
+                  patch("builtins.print"),
+                  self.assertRaisesRegex(RuntimeError, "skills-docs review for 2026-12-04 failed")):
+                run_pending(root)
+            self.assertCountEqual([call.kwargs["check"] for call in run.call_args_list],
+                                  ["product", "skills-docs", "tests"])
+            self.assertTrue((root / "failed" / "review-2026-12-04-skills-docs.json").exists())
+            self.assertTrue((root / "completed" / "review-2026-12-04-tests.json").exists())
+            self.assertTrue((root / "completed" / legacy.name).exists())
+
+    def test_unchanged_head_is_reviewed_and_each_check_keeps_its_own_receipt(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             sha = "a" * 40
             review.save(root / "last-run.json", {"sources": {"base": sha}, "result": {"status": "published"}})
-            checks = dict.fromkeys(review.CHECKS, "Checked")
             context = {"sources": {"base": sha}}
+            decision = {"observation": "Checked", "proposal": None}
             with (patch.multiple(review, REPO="example/project", STATE_DIRECTORY=root, STATE=root / "state.json"),
                   patch.object(review, "branch_sha", return_value=sha),
                   patch.object(review, "collect_context", return_value=context),
-                  patch.object(review, "ask_codex", return_value=({"checks": checks, "proposal": None}, {}, [])) as codex):
-                self.assertEqual(review.run_review(), {"status": "no-proposal"})
-                self.assertEqual(review.run_review(), {"status": "no-proposal"})
-                self.assertEqual(codex.call_count, 2)
-            self.assertEqual(json.loads((root / "last-run.json").read_text())["decision"]["checks"], checks)
+                  patch.object(review, "ask_codex", return_value=(decision, {}, [])) as codex):
+                self.assertEqual(review.run_review(check="skills-docs"), {"status": "no-proposal"})
+                self.assertEqual(review.run_review(check="tests"), {"status": "no-proposal"})
+                self.assertEqual([call.args for call in codex.call_args_list],
+                                 [(context, "skills-docs"), (context, "tests")])
+            for check in ("skills-docs", "tests"):
+                receipt = json.loads((root / f"last-run-{check}.json").read_text())
+                self.assertEqual(receipt["check"], check)
+                self.assertEqual(receipt["decision"], decision)
 
     def test_branch_advance_does_not_publish(self):
         sha = "a" * 40
@@ -48,7 +82,7 @@ class ReviewAutomationTest(unittest.TestCase):
               patch.object(review, "list_issues", return_value=[]),
               patch.object(review, "api"),
               patch.object(review, "gh") as gh):
-            result = review.publish(proposal, sha, [], {"published": {}}, "2026-12-05")
+            result = review.publish(proposal, sha, [], {"published": {}}, "2026-12-05", "product")
         self.assertEqual(result, {"status": "source-advanced"})
         gh.assert_not_called()
 
@@ -60,7 +94,7 @@ class ReviewAutomationTest(unittest.TestCase):
               patch.dict(review.os.environ, {"SOFTWARE_FACTORY_GITHUB_LOGIN": ""}),
               patch.object(review, "api", side_effect=[repo, {"workflow_runs": []}]),
               patch.object(review, "list_issues", side_effect=[[], [closed]])):
-            context = review.collect_context("a" * 40)
+            context = review.collect_context("a" * 40, "tests")
         self.assertEqual(context["closed_issues"], [
             {"number": 199, "title": "较早的提案", "state_reason": "COMPLETED",
              "prior_proposal": closed["body"]},
@@ -86,9 +120,10 @@ class ReviewAutomationTest(unittest.TestCase):
     def test_publisher_supplies_and_verifies_the_review_label(self):
         url = "https://github.com/example/project/issues/12"
         sha = "a" * 40
-        proposal = {"topic": "missing-regression-case", "category": "tests", "title": "增加回归测试",
+        proposal = {"topic": "missing-regression-case", "title": "增加回归测试",
                     "finding": "发现", "change": "建议", "acceptance": "验收"}
-        state = {"published": {}}
+        state = {"published": {"old-product-topic": {"url": "https://github.com/example/project/issues/11",
+                                                      "day": "2026-12-09"}}}
 
         def gh(*args):
             if args[:2] == ("issue", "create"):
@@ -105,19 +140,22 @@ class ReviewAutomationTest(unittest.TestCase):
               patch.object(review, "list_issues", return_value=[]),
               patch.object(review, "api"), patch.object(review, "save"), patch.object(review, "gh", side_effect=gh)):
             with self.assertRaisesRegex(RuntimeError, "Published Issue did not match"):
-                review.publish(proposal, sha, [], state, "2026-12-09")
+                review.publish(proposal, sha, [], state, "2026-12-09", "tests")
             issue["labels"].append({"name": "software-factory-review"})
             with patch.object(review, "list_issues", return_value=[issue]):
                 review.reconcile(state)
             self.assertEqual(state["published"][proposal["topic"]]["url"], url)
+            self.assertEqual(state["published"][proposal["topic"]]["check"], "tests")
             self.assertNotIn("pending", state)
+            self.assertEqual(review.publish({**proposal, "topic": "another-regression"}, sha, [], state,
+                                            "2026-12-09", "tests"), {"status": "daily-limit"})
 
     def test_closed_issue_prevents_republishing_with_a_different_topic(self):
         closed = {"title": "[优化] 减少画布加载时间", "body": "", "url": "https://github.com/example/project/issues/8"}
         proposal = {"topic": "new-workspace-topic", "title": "减少画布加载时间"}
         with (patch.object(review, "list_issues", side_effect=[[], [closed]]),
               patch.object(review, "gh") as gh):
-            result = review.publish(proposal, "a" * 40, [], {"published": {}}, "2026-12-05")
+            result = review.publish(proposal, "a" * 40, [], {"published": {}}, "2026-12-05", "product")
         self.assertEqual(result, {"status": "already-filed", "url": closed["url"]})
         gh.assert_not_called()
 
@@ -133,7 +171,7 @@ class ReviewAutomationTest(unittest.TestCase):
                        "-c", "commit.gpgsign=false", "commit", "-qm", "Add source")
             sha = review.git(*git, "rev-parse", "HEAD").strip()
             source.write_text("\n" * 10)
-            proposal = {"topic": "workspace-performance", "category": "product", "title": "减少画布加载时间",
+            proposal = {"topic": "workspace-performance", "title": "减少画布加载时间",
                         "finding": "发现", "change": "建议", "acceptance": "验收",
                         "references": ["source file.py#L2-L3"]}
             with patch.object(review, "BASE", "https://github.com/example/project"):
