@@ -72,8 +72,8 @@ def workflow_areas(turns):
     return areas, friction_areas
 
 
-async def read_history(codex, socket, worktrees, repo, cutoff):
-    async with connect(codex, socket) as client:
+async def read_history(node, socket, worktrees, repo, cutoff):
+    async with connect(node, socket) as client:
         page = await client.request("thread/list", {
             "cwd": worktrees, "limit": CHAT_LIMIT * 2, "sortKey": "updated_at",
             "modelProviders": [], "sourceKinds": ["cli", "vscode", "appServer"],
@@ -100,7 +100,7 @@ async def read_history(codex, socket, worktrees, repo, cutoff):
                             for area, count in sorted(counts.items()) if count >= 2}}
 
 
-def collect_workflow_history(codex, socket, project, repo, git):
+def collect_workflow_history(node, socket, project, repo, git):
     if not project:
         return {"status": "disabled"}
     root = Path(project)
@@ -110,6 +110,6 @@ def collect_workflow_history(codex, socket, project, repo, git):
         worktrees = project_worktrees(root, repo, git)
         if not worktrees:
             return {"status": "unavailable"}
-        return asyncio.run(asyncio.wait_for(read_history(codex, socket, worktrees, repo, cutoff), timeout=20))
+        return asyncio.run(asyncio.wait_for(read_history(node, socket, worktrees, repo, cutoff), timeout=20))
     except (OSError, RuntimeError, ValueError, LookupError, TypeError):
         return {"status": "unavailable"}

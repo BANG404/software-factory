@@ -47,11 +47,11 @@ class AppServer:
 
 
 @asynccontextmanager
-async def connect(codex, socket):
+async def connect(node, socket):
     if not Path(socket).is_absolute():
         raise ValueError("Configure an absolute shared Codex socket")
     process = await asyncio.create_subprocess_exec(
-        codex, "app-server", "proxy", "--sock", socket,
+        node, str(Path(__file__).with_name("shared_codex_socket.mjs")), socket,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL, limit=16 * 1024 * 1024,
     )
@@ -83,8 +83,8 @@ def turn_settings(home, profile):
     return settings
 
 
-async def review_turn(codex, socket, project, checkout, title, prompt, schema, settings, bind):
-    async with connect(codex, socket) as client:
+async def review_turn(node, socket, project, checkout, title, prompt, schema, settings, bind):
+    async with connect(node, socket) as client:
         start = await asyncio.wait_for(client.request("thread/start", {
             "cwd": str(project), "ephemeral": False, "approvalPolicy": "never", "sandbox": "read-only",
         }), timeout=15)

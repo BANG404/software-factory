@@ -34,7 +34,7 @@ class ReviewAutomationTest(unittest.TestCase):
               patch.object(review, "collect_workflow_history", return_value=aggregate) as history):
             self.assertEqual(review.collect_context("a" * 40, "skills-docs")["workflow_history"], aggregate)
             self.assertNotIn("workflow_history", review.collect_context("a" * 40, "product"))
-            history.assert_called_once_with(review.CODEX, "/socket", "/checkout", "example/project", review.git)
+            history.assert_called_once_with(review.NODE, "/socket", "/checkout", "example/project", review.git)
 
     def test_history_restricts_chats_to_the_named_repository_and_worktrees(self):
         chat = {"id": "ok", "cwd": "/project/worktree", "updatedAt": 100,

@@ -38,12 +38,12 @@ migration. Start the controller without the external listener setting so it
 can read GitHub directly. Set the worker entrypoint in the configuration to
 the immutable Software Factory release path.
 
-The host review service requires Python 3.11+, Git, Codex CLI and GitHub CLI.
+The host review service requires Python 3.11+, Node 24, Git, GitHub CLI and the shared Codex App Server.
 Set `SOFTWARE_FACTORY_REPOSITORY`, `SOFTWARE_FACTORY_BASE_BRANCH`,
 `SOFTWARE_FACTORY_REVIEW_STATE`, and `SOFTWARE_FACTORY_REVIEW_QUEUE`
 in the systemd environment file. Keep state and queue paths outside Git.
 Set `SOFTWARE_FACTORY_GITHUB_LOGIN` to pin the expected GitHub account and
-`SOFTWARE_FACTORY_GH` or `SOFTWARE_FACTORY_CODEX` if either binary is outside
+`SOFTWARE_FACTORY_GH` or `SOFTWARE_FACTORY_NODE` if either binary is outside
 the service PATH. Set `SOFTWARE_FACTORY_ISSUE_EXECUTOR_CONFIG` to the IssueRelay
 configuration file so both services use the same `sharedDaemonSocket`.
 Set `SOFTWARE_FACTORY_CODEX_PROJECT_DIR` to the local checkout of the configured

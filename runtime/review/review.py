@@ -24,7 +24,7 @@ BRANCH = os.environ.get("SOFTWARE_FACTORY_BASE_BRANCH", "alpha")
 BASE = f"https://github.com/{REPO}"
 GH = os.environ.get("SOFTWARE_FACTORY_GH", "gh")
 GIT = os.environ.get("SOFTWARE_FACTORY_GIT", "git")
-CODEX = os.environ.get("SOFTWARE_FACTORY_CODEX", "codex")
+NODE = os.environ.get("SOFTWARE_FACTORY_NODE", "node")
 CODEX_PROFILE = os.environ.get("SOFTWARE_FACTORY_CODEX_PROFILE")
 CODEX_PROJECT = os.environ.get("SOFTWARE_FACTORY_CODEX_PROJECT_DIR")
 ISSUE_EXECUTOR_CONFIG = os.environ.get("SOFTWARE_FACTORY_ISSUE_EXECUTOR_CONFIG")
@@ -123,7 +123,7 @@ def collect_context(sha, check):
     if check == "tests":
         context["actions_at_base"] = test_run_context(sha)
     elif check == "skills-docs":
-        context["workflow_history"] = collect_workflow_history(CODEX, shared_socket(), CODEX_PROJECT, REPO, git)
+        context["workflow_history"] = collect_workflow_history(NODE, shared_socket(), CODEX_PROJECT, REPO, git)
     return context
 
 
@@ -171,7 +171,7 @@ def run_codex(worktree, message, title, bind):
         raise ValueError("Codex project must match the review repository")
     home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
     return asyncio.run(review_turn(
-        CODEX, shared_socket(), project, worktree, title, message,
+        NODE, shared_socket(), project, worktree, title, message,
         json.loads((ROOT / "decision-schema.json").read_text()), turn_settings(home, CODEX_PROFILE), bind,
     ))
 
