@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { eligible, isHumanBlocker, pages, readIssue, RepositoryMutex, sameIdentity, sameRepository, validateResult } from './issue-relay-core.ts';
 import type { Api, Config, Issue, Job, Provider, Runner, Store } from './issue-relay-core.ts';
 import { integrateTask } from './issue-relay-integration.ts';
-import { hydrateThread, hydrateWorkspace, runNative } from './issue-relay-native.ts';
+import { hydrateThread, hydrateWorkspace, prepareNativeDispatch, runNative } from './issue-relay-native.ts';
 import { publishNotice, publishProgressNotice } from './issue-relay-conversation.ts';
 import { assertPublicCopy, assertPublicResult } from './issue-relay-policy.ts';
 import { assertValidation, changedScope } from './issue-relay-validation.ts';
@@ -13,7 +13,7 @@ import { changedLines, coverageDiffArgs } from './issue-relay-diff-coverage.ts';
 import { publishEvidence } from './issue-relay-publication.ts';
 import { attachGitHubEvidence } from './issue-relay-github-attachments.ts';
 import { disableAutoMergeBeforePush } from './issue-relay-github-merge.ts';
-import { visibleRegisteredWorktrees, withIssueResultFile, workspaceSnapshot } from './issue-relay-workspace.ts';
+import { assertLinkedWorktree, withIssueResultFile, workspaceSnapshot } from './issue-relay-workspace.ts';
 import { completeIssue, markGitHubIssueActive } from './issue-relay-issue-state.ts';
 import { withDeliveryCommand } from './issue-relay-session-delivery.ts';
 import type { AskDeliveryAgent } from './issue-relay-session-delivery.ts';
@@ -100,13 +100,16 @@ export async function processJob(config: Config, store: Store, job: Job, api: Ap
   // A new round starts at a fresh upstream baseline and keeps the old thread ID.
   if (job.baseSha && !job.worktree && !job.previousPrs?.length) await hydrateWorkspace(config, store, job, runner, signal);
   phase('prepare');
-  const registeredWorktrees = async () => visibleRegisteredWorktrees(await git('worktree', 'list', '--porcelain', '-z'));
   await repositoryMutex.run(async () => {
+    if (config.nativeWorktree && !job.worktree) {
+      if (config.kubernetesExecution) throw new Error('Kubernetes worker requires a prepared native worktree binding');
+      await prepareNativeDispatch(config, store, job, api, runner, signal);
+    }
     if (!job.baseSha) {
       await git('fetch', '--no-tags', config.upstreamRemote, config.baseBranch);
       const baseSha = (await git('rev-parse', `${config.upstreamRemote}/${config.baseBranch}`)).trim();
       if ((await git('branch', '--list', job.branch)).trim()) throw new Error('Task branch already exists without a recorded baseline');
-      store.update(job, { baseSha, worktreesBefore: await registeredWorktrees() });
+      store.update(job, { baseSha });
     }
     if (!job.worktree && (await git('status', '--porcelain')).trim()) throw new Error('Keep the source checkout clean before native worktree creation');
     if (!job.worktree) {
@@ -114,16 +117,19 @@ export async function processJob(config: Config, store: Store, job: Job, api: Ap
       fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
       const worktree = path.join(fs.realpathSync(parent), `${job.number.toLowerCase()}-${job.id}${job.round && job.round > 1 ? `-${job.round}` : ''}`);
       if (fs.existsSync(worktree)) {
-        if (!(await registeredWorktrees()).includes(worktree)
-          || (await runner('git', ['rev-parse', 'HEAD'], { cwd: worktree, signal })).trim() !== job.baseSha) throw new Error('Existing Issue worktree does not match its registered base');
+        await assertLinkedWorktree(config.repositoryPath, worktree, runner, signal);
+        if ((await runner('git', ['rev-parse', 'HEAD'], { cwd: worktree, signal })).trim() !== job.baseSha) {
+          throw new Error('Existing Issue worktree does not match its registered base');
+        }
       } else await git('worktree', 'add', '--detach', worktree, job.baseSha!);
       store.update(job, { worktree });
     }
   }, signal);
-  if (!(await registeredWorktrees()).includes(job.worktree) || job.worktree === fs.realpathSync(config.repositoryPath)
+  if (job.worktree === fs.realpathSync(config.repositoryPath)
     || Object.values(store.state.jobs).some(other => other.id !== job.id && (other.worktree === job.worktree || other.integration?.worktree === job.worktree))) {
     throw new Error('Recorded Issue worktree is missing or belongs to another task');
   }
+  await assertLinkedWorktree(config.repositoryPath, job.worktree, runner, signal);
 
   phase('agent');
   const baseline = await workspaceSnapshot(job.worktree, runner, signal);

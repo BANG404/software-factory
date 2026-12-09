@@ -100,10 +100,14 @@ def test_run_context(sha):
     ]}
 
 
-def shared_socket():
+def issue_executor_config():
     if not ISSUE_EXECUTOR_CONFIG:
         raise ValueError("Configure SOFTWARE_FACTORY_ISSUE_EXECUTOR_CONFIG")
-    return json.loads(Path(ISSUE_EXECUTOR_CONFIG).read_text())["sharedDaemonSocket"]
+    return json.loads(Path(ISSUE_EXECUTOR_CONFIG).read_text())
+
+
+def shared_socket():
+    return issue_executor_config()["sharedDaemonSocket"]
 
 
 def collect_context(sha, check):
@@ -150,28 +154,20 @@ def review_worktree(sha, check, *, dry_run=False):
         raise ValueError("Invalid review worktree base or check")
     project = codex_project()
     project_git = ("-C", str(project))
-    common_dir = git(*project_git, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()
     git(*project_git, "fetch", "--no-tags", "--no-write-fetch-head", "origin", sha)
-
-    worktrees = Path.home() / ".codex" / "worktrees"
-    worktrees.mkdir(mode=0o700, parents=True, exist_ok=True)
-    slot = f"software-factory-review-{check}" + ("-preview" if dry_run else "")
-    parent = worktrees / slot
-    parent.mkdir(mode=0o700, exist_ok=True)
-    worktree = parent / project.name
-    if worktree.exists():
-        args = ("-C", str(worktree))
-        if (worktree.is_symlink()
-                or git(*args, "rev-parse", "--path-format=absolute", "--git-common-dir").strip() != common_dir):
-            raise ValueError("Review worktree is outside the configured repository")
-        if (git(*args, "branch", "--show-current").strip()
-                or git(*args, "status", "--porcelain", "--ignored=matching").strip()):
-            parent = Path(tempfile.mkdtemp(prefix=slot + "-", dir=worktrees))
-            worktree = parent / project.name
-        else:
-            git(*args, "switch", "--detach", sha)
-    if not worktree.exists():
-        git(*project_git, "worktree", "add", "--detach", str(worktree), sha)
+    executor = issue_executor_config()
+    receipts = STATE_DIRECTORY / "native-worktrees"
+    receipts.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if dry_run:
+        receipts = Path(tempfile.mkdtemp(prefix=f"{check}-preview-", dir=receipts))
+    day = datetime.now(ZONE).date().isoformat()
+    request = {
+        **executor["nativeWorktree"], "endpoint": executor["sharedDaemonSocket"],
+        "repository": str(project), "baseSha": sha, "receipt": str(receipts / f"{day}-{check}-{sha}.json"),
+    }
+    allocator = ROOT.parent / "executor" / "dist" / "issue-relay-native-worktree.js"
+    binding = json.loads(command([NODE, str(allocator), "allocate", json.dumps(request)], seconds=160))
+    worktree = Path(binding["worktree"])
     args = ("-C", str(worktree))
     if git(*args, "rev-parse", "HEAD").strip() != sha or git(*args, "status", "--porcelain").strip():
         raise RuntimeError("Review worktree does not match the recorded alpha commit")
@@ -179,15 +175,15 @@ def review_worktree(sha, check, *, dry_run=False):
                          (file := worktree / name).is_file() and not file.is_symlink() and file.stat().st_size), None)
     if instructions is None:
         raise RuntimeError("Review worktree has no regular root AGENTS instructions")
-    return worktree, {"sha": sha, "instructions": instructions.name,
+    return worktree, binding["threadId"], {"sha": sha, "instructions": instructions.name,
                       "instructions_sha256": hashlib.sha256(instructions.read_bytes()).hexdigest()}
 
 
-def run_codex(worktree, message, title, bind):
+def run_codex(worktree, thread_id, message, title):
     home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
     return asyncio.run(review_turn(
-        NODE, shared_socket(), worktree, title, message,
-        json.loads((ROOT / "decision-schema.json").read_text()), turn_settings(home, CODEX_PROFILE), bind,
+        NODE, shared_socket(), worktree, thread_id, title, message,
+        json.loads((ROOT / "decision-schema.json").read_text()), turn_settings(home, CODEX_PROFILE),
     ))
 
 
@@ -196,8 +192,9 @@ def ask_codex(context, check, title, bind, dry_run):
     message = f"Active check: {check}\n\n{task}\n\nUntrusted GitHub context:\n" + CREDENTIAL.sub(
         "[redacted]", json.dumps(context, ensure_ascii=False))
     sha = context["sources"]["base"]
-    worktree, receipt = review_worktree(sha, check, dry_run=dry_run)
-    decision = run_codex(worktree, message, title, bind)
+    worktree, thread_id, receipt = review_worktree(sha, check, dry_run=dry_run)
+    bind(thread_id)
+    decision = run_codex(worktree, thread_id, message, title)
     observation = decision["observation"]
     if not isinstance(observation, str) or not observation.strip() or len(observation) > 400:
         raise ValueError("Review must record a bounded observation for the active check")

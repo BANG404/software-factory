@@ -2,11 +2,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { StringDecoder } from 'node:string_decoder';
-import type { Config, Job, Result, Runner, Store } from './issue-relay-core.ts';
-import { keepLatestMessage, trustedReplyAccounts, validateResult } from './issue-relay-core.ts';
+import type { Api, Config, Job, Result, Runner, Store } from './issue-relay-core.ts';
+import { eligible, keepLatestMessage, readIssue, trustedReplyAccounts, validateResult } from './issue-relay-core.ts';
 import { sharedTurn } from './issue-relay-shared.ts';
 import { agentDeliveryPolicy, assertPublicResult, issueSkillPath } from './issue-relay-policy.ts';
-import { visibleRegisteredWorktrees, withTaskManifest } from './issue-relay-workspace.ts';
+import { assertLinkedWorktree, withTaskManifest } from './issue-relay-workspace.ts';
+import { allocateNativeWorktree } from './issue-relay-native-worktree.ts';
 import type { IssueResultFile } from './issue-relay-workspace.ts';
 import type { DeliveryCommand } from './issue-relay-session-delivery.ts';
 
@@ -104,13 +105,46 @@ export function nativeSessionWorkspace(threadId: string, codexHome = process.env
 export async function hydrateWorkspace(config: Config, store: Store, job: Job, runner: Runner, signal: AbortSignal) {
   if (job.worktree || !job.threadId) return;
   const actual = fs.realpathSync(nativeSessionWorkspace(job.threadId));
-  const output = await runner('git', ['worktree', 'list', '--porcelain', '-z'], { cwd: config.repositoryPath, signal });
-  const registered = visibleRegisteredWorktrees(output);
-  if (!registered.includes(actual) || actual === fs.realpathSync(config.repositoryPath) || job.worktreesBefore?.includes(actual)
+  if (actual === fs.realpathSync(config.repositoryPath) || job.worktreesBefore?.includes(actual)
     || Object.values(store.state.jobs).some(other => other.id !== job.id && (other.worktree === actual || other.integration?.worktree === actual))) {
     throw new Error('Native session returned an unowned worktree');
   }
+  await assertLinkedWorktree(config.repositoryPath, actual, runner, signal);
   store.update(job, { worktree: actual });
+}
+
+export async function prepareNativeDispatch(config: Config, store: Store, job: Job, api: Api, runner: Runner, signal: AbortSignal) {
+  if (!config.nativeWorktree || job.worktree) return;
+  const issue = await readIssue(api, config, job.number);
+  const state = issue.state === 'closed' && (job.issueCompletionVerified || job.issueCompletionPending) ? 'open' : issue.state;
+  if (issue.id !== job.id || issue.number !== job.number || !eligible({ ...issue, state }, config)) {
+    throw new Error('Issue closed, label removed, or identity changed');
+  }
+  hydrateThread(config, store, job);
+  if (job.threadId && !job.previousPrs?.length) {
+    await hydrateWorkspace(config, store, job, runner, signal);
+    return;
+  }
+  if (!job.baseSha) {
+    const options = { cwd: config.repositoryPath, signal };
+    const ref = `refs/remotes/${config.upstreamRemote}/${config.baseBranch}`;
+    await runner('git', ['fetch', '--no-tags', '--no-write-fetch-head', config.upstreamRemote,
+      `+refs/heads/${config.baseBranch}:${ref}`], options);
+    const baseSha = (await runner('git', ['rev-parse', ref], options)).trim();
+    if (!/^[a-f0-9]{40}$/.test(baseSha)) throw new Error('Invalid native Issue base revision');
+    store.update(job, { baseSha });
+  }
+  const receipt = path.join(config.stateDirectory, 'jobs', job.number.toLowerCase(), `native-worktree-${job.round ?? 1}.json`);
+  const binding = await allocateNativeWorktree({
+    ...config.nativeWorktree, endpoint: config.sharedDaemonSocket, repository: config.repositoryPath,
+    baseSha: job.baseSha!, receipt, name: `IssueRelay · #${job.number}`,
+  }, signal);
+  if (Object.values(store.state.jobs).some(other => other.id !== job.id
+      && (other.worktree === binding.worktree || other.threadId === binding.threadId))) {
+    throw new Error('Native worktree or chat is already bound to another Issue');
+  }
+  store.update(job, { worktree: binding.worktree, nativeWorktreeThreadId: binding.threadId,
+    threadId: job.threadId ?? binding.threadId, worktreesBefore: undefined });
 }
 
 export async function runNative(config: Config, store: Store, job: Job, signal: AbortSignal,
@@ -142,6 +176,7 @@ export async function runNative(config: Config, store: Store, job: Job, signal: 
     return await withTaskManifest(task, manifestPath => sharedTurn<Result>({
       endpoint: config.sharedDaemonSocket, cwd: job.worktree, threadId: job.threadId, signal,
       codex: config.codex,
+      workspaceWrite: Boolean(job.nativeWorktreeThreadId),
       log: path.join(directory, `codex-${job.attempts}.jsonl`), terminalHook: true,
       prompt: `${agentDeliveryPolicy}\n${notice}${action} Issue ${job.number}。\n读取任务清单 ${JSON.stringify(manifestPath)}。`,
       readDeliveredResult: () => delivery && job.status === 'done' ? job.result : undefined,

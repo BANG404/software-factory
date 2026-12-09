@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import { hydrateThread, hydrateWorkspace, reconcileMessages } from './issue-relay-native.ts';
 import { keepLatestMessage, processGroupAlive } from './issue-relay-core.ts';
 import type { Config, Job, Runner, Store } from './issue-relay-core.ts';
+import { assertLinkedWorktree } from './issue-relay-workspace.ts';
 
 // Called only after the previous worker and its complete process group exited.
 // Re-read local and remote receipts before invalidating the interrupted result.
@@ -24,8 +25,7 @@ export async function prepareInterruptedResume(config: Config, store: Store, job
       || Object.values(store.state.jobs).some(other => other.id !== job.id && (other.worktree === actual || other.integration?.worktree === actual))) {
       throw new Error('Interrupted task worktree ownership does not match this Issue');
     }
-    const registered = (await git('worktree', 'list', '--porcelain', '-z')).split('\0').includes(`worktree ${job.worktree}`);
-    if (!registered) throw new Error('Interrupted task worktree is no longer registered');
+    await assertLinkedWorktree(config.repositoryPath, job.worktree, runner, signal);
     const workGit = (...args: string[]) => runner('git', args, { cwd: job.worktree, signal });
     head = (await workGit('rev-parse', 'HEAD')).trim();
     const expected = job.commit ?? job.agentBaseSha ?? job.baseSha;

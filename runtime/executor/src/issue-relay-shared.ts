@@ -14,6 +14,7 @@ export async function sharedTurn<T>(options: {
   endpoint: string; cwd: string; threadId?: string; prompt: string;
   signal: AbortSignal; log: string; terminalHook?: boolean;
   codex?: CodexSettings;
+  workspaceWrite?: boolean;
   bind: (threadId: string) => void; accepted?: () => void;
   onBackgroundWait?: (waiting: boolean) => void;
 } & ({ schema: object; readResult?: never; readDeliveredResult?: never }
@@ -107,6 +108,8 @@ export async function sharedTurn<T>(options: {
         starting = true;
         const start = await rpc('turn/start', { threadId, input: [{ type: 'text', text: options.prompt }],
           ...options.codex,
+          ...(options.workspaceWrite ? { approvalPolicy: 'never',
+            sandboxPolicy: { type: 'workspaceWrite', writableRoots: [options.cwd], networkAccess: true } } : {}),
           ...(options.schema ? { outputSchema: options.schema } : {}) });
         starting = false;
         if (!initialObserved) turnId = start.turn.id;

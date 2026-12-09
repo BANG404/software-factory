@@ -79,6 +79,14 @@ export function makeKubernetesJob(config: Config, job: Job): KubernetesJob {
     'issue-relay/issue': issue, 'issue-relay/attempt': String(job.attempts) };
   const request = path.join(attemptDirectory(config, name), 'request.json');
   const { env, volumes, volumeMounts, nodeSelector, securityContext } = runtimeBindings(config);
+  if (job.nativeWorktreeThreadId) {
+    const root = config.nativeWorktree && path.join(config.nativeWorktree.codexHome, 'worktrees') + path.sep;
+    if (!root || !safePath(job.worktree) || !job.worktree.startsWith(root) || !job.threadId || !job.baseSha) {
+      throw new Error('Worker assignment lacks a valid native worktree binding');
+    }
+    volumes.push({ name: 'task-worktree', hostPath: { path: job.worktree, type: 'Directory' } });
+    volumeMounts.push({ name: 'task-worktree', mountPath: job.worktree, readOnly: false });
+  }
   return { apiVersion: 'batch/v1', kind: 'Job', metadata: { name, namespace: settings.namespace, labels },
     spec: { backoffLimit: 0, activeDeadlineSeconds: config.jobTimeoutSeconds + 90,
       template: { metadata: { labels }, spec: {

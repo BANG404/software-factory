@@ -168,6 +168,7 @@ async function queueFollowup(config: Config, store: Store, job: Job, api: Api) {
     const round = (job.round ?? 1) + 1;
     Object.assign(values, { round, previousPrs: [...(job.previousPrs ?? []), job.pr!], pr: undefined,
       baseSha: undefined, agentBaseSha: undefined, previousCommit: undefined, worktree: '', worktreesBefore: undefined,
+      nativeWorktreeThreadId: undefined,
       integration: undefined,
       branch: `codex/issue-relay-${job.number.toLowerCase()}-followup-${round}` });
   }

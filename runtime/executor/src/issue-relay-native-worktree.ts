@@ -1,0 +1,170 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
+import WebSocket from 'ws';
+import { atomicJson } from './issue-relay-core.ts';
+
+const exec = promisify(execFile);
+const executable = fileURLToPath(import.meta.url);
+const shaPattern = /^[a-f0-9]{40}$/;
+const idPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+
+export type NativeWorktree = { codexBin: string; codexHome: string };
+type Request = NativeWorktree & { endpoint: string; repository: string; baseSha: string; receipt: string; name?: string };
+type Binding = { status: 'ready'; threadId: string; worktree: string; baseSha: string; repository: string };
+type Receipt = Binding | { status: 'starting'; baseSha: string; repository: string; threadId?: string };
+
+const safePath = (value: unknown) => typeof value === 'string' && path.isAbsolute(value)
+  && path.normalize(value) === value && value !== '/' && !/[\0\r\n]/.test(value);
+export function validNativeWorktree(value: NativeWorktree) {
+  return Boolean(value && safePath(value.codexBin) && safePath(value.codexHome));
+}
+function inside(root: string, location: string) {
+  const relative = path.relative(root, location);
+  return relative !== '' && !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`);
+}
+
+async function rpc<T>(endpoint: string, method: string, params: object, signal?: AbortSignal, timeoutMs = 150_000): Promise<T> {
+  signal?.throwIfAborted();
+  return new Promise<T>((resolve, reject) => {
+    const ws = new WebSocket(`ws+unix://${endpoint}:/`, { handshakeTimeout: 10_000, maxPayload: 4 * 1024 * 1024 });
+    const wait = setTimeout(() => finish(new Error(`Shared Codex timed out for ${method}`)), timeoutMs);
+    const abort = () => finish(signal!.reason);
+    let done = false;
+    function finish(error?: unknown, value?: T) {
+      if (done) return;
+      done = true;
+      clearTimeout(wait);
+      signal?.removeEventListener('abort', abort);
+      ws.close();
+      if (error !== undefined) reject(error);
+      else resolve(value!);
+    }
+    const send = (value: object) => ws.send(JSON.stringify(value));
+    signal?.addEventListener('abort', abort, { once: true });
+    ws.on('error', error => finish(error));
+    ws.on('close', () => finish(new Error(`Shared Codex disconnected during ${method}`)));
+    ws.on('open', () => send({ id: 1, method: 'initialize', params: { clientInfo: { name: 'software_factory_worktrees', version: '1' } } }));
+    ws.on('message', data => {
+      try {
+        const response = JSON.parse(data.toString());
+        if (!response.method && (response.id === 1 || response.id === 2) && response.error) {
+          finish(new Error(response.error.message));
+        } else if (response.id === 1 && response.result) {
+          send({ method: 'initialized' });
+          send({ id: 2, method, params });
+        } else if (!response.method && response.id === 2) finish(undefined, response.result);
+      } catch (error) { finish(error); }
+    });
+  });
+}
+
+async function git(cwd: string, ...args: string[]) {
+  return (await exec('git', args, { cwd })).stdout.trim();
+}
+
+function readBinding(request: Request): Binding | undefined {
+  if (!fs.existsSync(request.receipt)) return;
+  const value = JSON.parse(fs.readFileSync(request.receipt, 'utf8')) as Receipt;
+  if (value.repository !== request.repository || value.baseSha !== request.baseSha) {
+    throw new Error('Native allocation receipt belongs to a different repository or base');
+  }
+  if (value.status === 'starting') {
+    throw new Error(`Native worktree allocation is awaiting reconciliation${value.threadId ? ` (chat ${value.threadId})` : ''}`);
+  }
+  if (value.status !== 'ready' || !idPattern.test(value.threadId) || !safePath(value.worktree)
+      || !inside(path.join(request.codexHome, 'worktrees'), value.worktree)) {
+    throw new Error('Invalid native worktree binding');
+  }
+  return value;
+}
+
+function validate(request: Request) {
+  if (!validNativeWorktree(request) || !safePath(request.repository) || !safePath(request.endpoint)
+      || !safePath(request.receipt) || !shaPattern.test(request.baseSha)) throw new Error('Invalid native worktree request');
+}
+
+export async function allocateNativeWorktree(request: Request, signal?: AbortSignal): Promise<Binding> {
+  validate(request);
+  const existing = readBinding(request);
+  if (existing) return existing;
+  fs.mkdirSync(path.dirname(request.receipt), { recursive: true, mode: 0o700 });
+  const common = await git(request.repository, 'rev-parse', '--path-format=absolute', '--git-common-dir');
+  const response = await rpc<{ exitCode: number; stderr: string }>(request.endpoint, 'command/exec', {
+    command: [process.execPath, executable, 'allocate-on-host', JSON.stringify(request)],
+    cwd: request.repository, timeoutMs: 130_000, outputBytesCap: 16_384,
+    sandboxPolicy: { type: 'workspaceWrite', networkAccess: true, writableRoots: [
+      request.repository, common, request.codexHome, path.dirname(request.receipt),
+    ] },
+  }, signal);
+  if (response.exitCode !== 0) throw new Error(`Native Codex worktree creation failed: ${response.stderr.trim().slice(-650)}`);
+  const binding = readBinding(request);
+  if (!binding) throw new Error('Shared Codex task finished without a native worktree binding');
+  return binding;
+}
+
+async function allocateOnHost(request: Request) {
+  validate(request);
+  if (readBinding(request)) return;
+  if (await git(request.repository, 'status', '--porcelain')) throw new Error('Native Codex requires a clean source checkout');
+  await git(request.repository, 'cat-file', '-e', `${request.baseSha}^{commit}`);
+  const started: Receipt = { status: 'starting', repository: request.repository, baseSha: request.baseSha };
+  fs.writeFileSync(request.receipt, JSON.stringify(started), { flag: 'wx', mode: 0o600 });
+
+  const child = spawn(request.codexBin, ['--ask-for-approval', 'never', 'exec',
+    '--worktree', '--cd', request.repository, '--json', '--sandbox', 'read-only',
+    'Worktree initialization only. Reply READY without using tools.'], {
+    cwd: request.repository, env: { ...process.env, CODEX_HOME: request.codexHome },
+    stdio: ['ignore', 'pipe', 'inherit'],
+  });
+  const completion = new Promise<number | null>((resolve, reject) => {
+    child.once('error', reject);
+    child.once('close', resolve);
+  });
+  let pending = '';
+  for await (const chunk of child.stdout.setEncoding('utf8')) {
+    pending += chunk;
+    const lines = pending.split('\n');
+    pending = lines.pop()!;
+    if (pending.length > 2 * 1024 * 1024) throw new Error('Native Codex emitted an oversized initialization event');
+    for (const line of lines) {
+      if (!line.startsWith('{')) continue;
+      const event = JSON.parse(line);
+      if (event.type !== 'thread.started' || !idPattern.test(event.thread_id)) continue;
+      if (started.threadId) throw new Error('Native Codex returned more than one session');
+      started.threadId = event.thread_id;
+      atomicJson(request.receipt, started);
+    }
+  }
+  if (await completion !== 0 || !started.threadId) throw new Error('Native Codex did not complete worktree initialization');
+
+  const threadId = started.threadId;
+  const { thread } = await rpc<{ thread: { id: string; cwd: string; ephemeral: boolean } }>(
+    request.endpoint, 'thread/read', { threadId, includeTurns: false });
+  if (thread.id !== threadId || thread.ephemeral || !safePath(thread.cwd)) throw new Error('Invalid initialization chat from shared Codex');
+  const worktree = fs.realpathSync(thread.cwd);
+  const root = fs.realpathSync(path.join(request.codexHome, 'worktrees'));
+  const common = await git(request.repository, 'rev-parse', '--path-format=absolute', '--git-common-dir');
+  if (!inside(root, worktree) || worktree === request.repository
+      || await git(worktree, 'rev-parse', '--path-format=absolute', '--git-common-dir') !== common
+      || await git(worktree, 'branch', '--show-current') || await git(worktree, 'status', '--porcelain')) {
+    throw new Error('Codex returned a worktree outside the expected clean repository');
+  }
+  if (await git(worktree, 'rev-parse', 'HEAD') !== request.baseSha) {
+    await git(worktree, 'switch', '--detach', request.baseSha);
+  }
+  if (await git(worktree, 'rev-parse', 'HEAD') !== request.baseSha) throw new Error('Native worktree base did not match');
+  await rpc(request.endpoint, 'thread/metadata/update', { threadId, gitInfo: { sha: request.baseSha } });
+  if (request.name) await rpc(request.endpoint, 'thread/name/set', { threadId, name: request.name });
+  atomicJson(request.receipt, { status: 'ready', threadId, worktree, repository: request.repository,
+    baseSha: request.baseSha } satisfies Binding);
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === executable) {
+  const request = JSON.parse(process.argv[3] ?? '{}') as Request;
+  const operation = process.argv[2] === 'allocate-on-host' ? allocateOnHost(request) : allocateNativeWorktree(request);
+  operation.then(value => { if (value) console.log(JSON.stringify(value)); })
+    .catch(error => { console.error(error.message); process.exitCode = 1; });
+}

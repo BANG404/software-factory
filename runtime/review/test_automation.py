@@ -13,38 +13,27 @@ from workflow_history import collect_workflow_history, recent_project_chats, wor
 
 
 class ReviewAutomationTest(unittest.TestCase):
-    def test_pinned_review_reuses_clean_worktree_and_preserves_local_changes(self):
+    def test_review_uses_the_native_binding_and_checks_its_pinned_commit(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            project = root / "project"
-            project.mkdir()
-            args = ("-C", str(project))
-            git = review.git
-            git(*args, "init", "--quiet", "--template=")
-            git(*args, "remote", "add", "origin", "https://github.com/example/project")
-            (project / "AGENTS.md").write_text("Use project guidance.\n")
-            git(*args, "add", "AGENTS.md")
-            git(*args, "-c", "user.name=Test", "-c", "user.email=test@example.test",
-                "-c", "commit.gpgsign=false", "commit", "-qm", "Add guidance")
-            sha = git(*args, "rev-parse", "HEAD").strip()
-
-            def local_git(*params):
-                if params[2] == "fetch":
-                    self.assertEqual(params[-1], sha)
-                    return ""
-                return git(*params)
-
-            with (patch.object(Path, "home", return_value=root),
-                  patch.multiple(review, CODEX_PROJECT=str(project), REPO="example/project", git=local_git)):
-                worktree, receipt = review.review_worktree(sha, "product")
-                self.assertEqual(receipt["sha"], sha)
-                self.assertEqual(review.review_worktree(sha, "product")[0], worktree)
-                local_file = worktree / "operator-notes.txt"
-                local_file.write_text("Keep my notes.")
-                replacement, _ = review.review_worktree(sha, "product")
-                self.assertNotEqual(replacement, worktree)
-                self.assertEqual(local_file.read_text(), "Keep my notes.")
-                self.assertEqual(git(*args, "status", "--porcelain").strip(), "")
+            worktree = Path(directory) / "native"
+            worktree.mkdir()
+            (worktree / "AGENTS.md").write_text("Use project guidance.\n")
+            sha = "a" * 40
+            config = {"nativeWorktree": {"codexBin": "/codex", "codexHome": "/home/test/.codex"},
+                      "sharedDaemonSocket": "/socket"}
+            binding = {"threadId": "native-chat", "worktree": str(worktree)}
+            with (patch.object(review, "STATE_DIRECTORY", Path(directory)),
+                  patch.object(review, "codex_project", return_value=Path("/project")),
+                  patch.object(review, "issue_executor_config", return_value=config),
+                  patch.object(review, "git", side_effect=["", sha, "", "", "b" * 40]),
+                  patch.object(review, "command", return_value=json.dumps(binding)) as allocate):
+                actual, thread, receipt = review.review_worktree(sha, "product")
+                self.assertEqual((actual, thread, receipt["sha"]), (worktree, "native-chat", sha))
+                invocation = allocate.call_args.args[0]
+                self.assertTrue(invocation[1].endswith("/issue-relay-native-worktree.js"))
+                self.assertEqual(json.loads(invocation[3])["baseSha"], sha)
+                with self.assertRaisesRegex(RuntimeError, "does not match"):
+                    review.review_worktree(sha, "product")
 
     def test_profile_supplies_model_effort_and_explicit_standard_speed(self):
         with tempfile.TemporaryDirectory() as directory:

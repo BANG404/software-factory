@@ -16,9 +16,10 @@ worktree pinned to that commit. The default schedule uses Asia/Shanghai.
 | 05:00 | Tests and CI |
 
 Each review starts a named, persistent project chat on the shared Codex App
-Server and records its thread ID and evidence in the local receipt. Each
-review kind reuses its own clean, detached project worktree. A worktree with
-local changes is preserved and another is created for the review. The same
+Server and records its thread ID and evidence in the local receipt. IssueRelay
+and scheduled reviews use the same host allocator. The host runs the native
+Codex `--worktree` entry point, records the chat ID, verifies the linked
+repository, and pins the new checkout before the actual turn. The same
 revision is eligible each day because evidence can change between runs. Codex
 uses both open and closed issues to identify existing proposals. The publisher
 validates source locations against the pinned commit, rechecks the branch tip
@@ -48,6 +49,10 @@ Set `SOFTWARE_FACTORY_GITHUB_LOGIN` to pin the expected GitHub account and
 `SOFTWARE_FACTORY_GH` or `SOFTWARE_FACTORY_NODE` if either binary is outside
 the service PATH. Set `SOFTWARE_FACTORY_ISSUE_EXECUTOR_CONFIG` to the IssueRelay
 configuration file so both services use the same `sharedDaemonSocket`.
+Configure `nativeWorktree.codexBin` and `nativeWorktree.codexHome` as the host
+paths to the Codex CLI and the directory shared by the daemon and CLI. For
+Kubernetes dispatch, the controller supplies the verified native worktree
+binding before the worker starts and mounts only that Issue's worktree.
 Set `SOFTWARE_FACTORY_CODEX_PROJECT_DIR` to the local checkout of the configured
 repository so review chats are displayed under that project.
 The default time zone is `Asia/Shanghai`. If changed, update

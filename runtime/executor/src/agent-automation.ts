@@ -10,7 +10,7 @@ import { acknowledgeDispatch, consumeRetryRequests, controlDirectory, dispatchRe
 import type { Api, Config, Job, Runner } from './issue-relay-core.ts';
 import { pollConversations, scheduleMessages } from './issue-relay-conversation.ts';
 import { superviseFailure } from './issue-relay-supervision.ts';
-import { reconcileMessages } from './issue-relay-native.ts';
+import { prepareNativeDispatch, reconcileMessages } from './issue-relay-native.ts';
 import { prepareInterruptedResume } from './issue-relay-interruption.ts';
 import { recordTechnicalFailure, reviewLegacyQuestions } from './issue-relay-autonomy.ts';
 import { trackGitHubPulls } from './issue-relay-pr-ci.ts';
@@ -306,7 +306,7 @@ function loadConfig(filename = configFile) {
 const configReload = {
   repositoryPath: 'restart', stateDirectory: 'restart', upstream: 'restart', fork: 'restart',
   upstreamRemote: 'restart', forkRemote: 'restart', baseBranch: 'restart', provider: 'restart',
-  giteeBin: 'restart', ghBin: 'restart', githubLogin: 'restart', sharedDaemonSocket: 'restart',
+  giteeBin: 'restart', ghBin: 'restart', githubLogin: 'restart', sharedDaemonSocket: 'restart', nativeWorktree: 'restart',
   kubernetesExecution: 'restart',
   label: 'live', intervalSeconds: 'live', jobTimeoutSeconds: 'live', maxConcurrentJobs: 'live',
   githubPrCi: 'live', githubIssueLifecycle: 'live', githubPrAttachments: 'live', githubAutoMerge: 'live',
@@ -497,6 +497,10 @@ export async function main() {
     else {
       if (job.recoveryPending) store.update(job, { phase: job.recoveryPending.phase, recoveryPending: undefined });
       if (workers) {
+        if (jobConfig.nativeWorktree && !job.worktree) {
+          await verifyRepository(jobConfig, run, signal);
+          await prepareNativeDispatch(jobConfig, store, job, createApi(jobConfig, run, signal), run, signal);
+        }
         assignKubernetesAttempt(jobConfig, store, job);
         await executeKubernetesAttempt(jobConfig, store, job, workers, signal, scheduler.controller.signal, () => scheduler.capacityChanged());
       } else await processJob(jobConfig, store, job, createApi(jobConfig, run, signal), run, signal, () => scheduler.capacityChanged());

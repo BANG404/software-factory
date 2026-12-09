@@ -7,7 +7,19 @@ import { Scheduler } from './agent-automation.ts';
 import { atomicJson, IssueInterrupt, Store, validateConfig } from './issue-relay-core.ts';
 import type { Job } from './issue-relay-core.ts';
 import type { KubernetesJob, KubernetesJobs } from './issue-relay-kubernetes-api.ts';
-import { assignKubernetesAttempt, attemptDirectory, executeKubernetesAttempt, workerRequest, workerStateFile, writeWorkerReceipt } from './issue-relay-kubernetes-executor.ts';
+import { assignKubernetesAttempt, attemptDirectory, executeKubernetesAttempt, makeKubernetesJob, workerRequest, workerStateFile, writeWorkerReceipt } from './issue-relay-kubernetes-executor.ts';
+
+test('mounts only the bound native task worktree in a new worker', t => {
+  const f = fixture(t);
+  f.config.nativeWorktree = { codexBin: '/opt/codex/codex', codexHome: '/host/codex' };
+  const job: Job = { ...f.job(20), threadId: 'native-thread', nativeWorktreeThreadId: 'native-thread',
+    baseSha: 'a'.repeat(40), worktree: '/host/codex/worktrees/abcd/platform' };
+  const pod = makeKubernetesJob(f.config, job).spec.template.spec;
+  assert.deepEqual(pod.volumes.at(-1), {
+    name: 'task-worktree', hostPath: { path: job.worktree, type: 'Directory' },
+  });
+  assert.throws(() => makeKubernetesJob(f.config, { ...job, worktree: '/host/codex' }), /native worktree binding/);
+});
 
 function fixture(t: { after: (cleanup: () => void) => void }) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'issue-relay-kube-'));

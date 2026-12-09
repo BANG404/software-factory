@@ -20,6 +20,17 @@ export function visibleRegisteredWorktrees(listing: string) {
   return worktrees;
 }
 
+export async function assertLinkedWorktree(repository: string, worktree: string, runner: Runner, signal: AbortSignal) {
+  const root = fs.realpathSync(worktree);
+  const commonArgs = ['rev-parse', '--path-format=absolute', '--git-common-dir'];
+  const common = (await runner('git', commonArgs, { cwd: repository, signal })).trim();
+  const worktreeCommon = (await runner('git', commonArgs, { cwd: root, signal })).trim();
+  const gitDir = (await runner('git', ['rev-parse', '--absolute-git-dir'], { cwd: root, signal })).trim();
+  if (root !== worktree || common !== worktreeCommon || path.dirname(gitDir) !== path.join(common, 'worktrees')) {
+    throw new Error('Recorded Issue worktree is not linked to its repository');
+  }
+}
+
 export async function withTaskManifest<T>(task: object, run: (manifestPath: string) => Promise<T>) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'issue-relay-task-'));
   const manifestPath = path.join(directory, 'task.json');

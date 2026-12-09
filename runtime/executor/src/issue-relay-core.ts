@@ -5,6 +5,8 @@ import { DEFAULT_COMMENT_WAKE_RULES, isResumeComment, matchesIssue } from './age
 import type { CommentWakeRule, IssueCandidate, IssueCompletionPolicy } from './agent-automation-rules.ts';
 import { validKubernetesExecution } from './issue-relay-kubernetes-executor.ts';
 import type { KubernetesAttempt, KubernetesExecution } from './issue-relay-kubernetes-executor.ts';
+import { validNativeWorktree } from './issue-relay-native-worktree.ts';
+import type { NativeWorktree } from './issue-relay-native-worktree.ts';
 export { isResumeComment, mentionsAccount } from './agent-automation-rules.ts';
 
 export type CodexSettings = { model: string; effort: string; serviceTier: string | null };
@@ -26,6 +28,7 @@ export type Config = {
   frontendPaths?: string[];
   integrationPaths?: string[];
   sharedDaemonSocket: string;
+  nativeWorktree?: NativeWorktree;
   codex?: CodexSettings;
   trustedReplyUsers?: string[]; commentWatchSince?: string; commentWakeRules?: CommentWakeRule[];
 };
@@ -67,6 +70,7 @@ export type Job = {
   githubPrCopyHead?: string;
   githubMerge?: import('./issue-relay-github-merge.ts').GitHubMerge;
   worktreesBefore?: string[];
+  nativeWorktreeThreadId?: string;
   integration?: { baseSha: string; worktree: string; commit?: string; result?: Result };
   threadId?: string; reporter?: string; agentBaseSha?: string; previousCommit?: string;
   sessionDelivering?: boolean;
@@ -249,6 +253,9 @@ export function validateConfig(config: Config): Config {
   config.maxConcurrentJobs ??= 3;
   if (typeof config.sharedDaemonSocket !== 'string' || !path.isAbsolute(config.sharedDaemonSocket)) {
     throw new Error('sharedDaemonSocket must be an absolute path to the shared Codex daemon');
+  }
+  if (config.nativeWorktree !== undefined && !validNativeWorktree(config.nativeWorktree)) {
+    throw new Error('nativeWorktree requires absolute codexBin and codexHome paths');
   }
   if (config.codex !== undefined) {
     const settings = config.codex;
