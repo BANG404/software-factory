@@ -18,8 +18,9 @@ worktree pinned to that commit. The default schedule uses Asia/Shanghai.
 Each review starts a named, persistent project chat on the shared Codex App
 Server and records its thread ID and evidence in the local receipt. IssueRelay
 and scheduled reviews use the same host allocator. The host runs the native
-Codex `--worktree` entry point, records the chat ID, verifies the linked
-repository, and pins the new checkout before the actual turn. The same
+Git worktree allocation under the Codex worktree directory, pins the new
+checkout to the verified source commit, and opens a persistent chat through
+the shared App Server. The real task is the first turn. The same
 revision is eligible each day because evidence can change between runs. Codex
 uses both open and closed issues to identify existing proposals. The publisher
 validates source locations against the pinned commit, rechecks the branch tip
