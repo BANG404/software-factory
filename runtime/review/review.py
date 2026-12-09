@@ -202,8 +202,10 @@ def ask_codex(context, check, title, bind, dry_run):
     observation = decision["observation"]
     if not isinstance(observation, str) or not observation.strip() or len(observation) > 400:
         raise ValueError("Review must record a bounded observation for the active check")
-    proposal = decision["proposal"]
-    references = validate(proposal, worktree, sha) if proposal is not None else []
+    proposals = decision["proposals"]
+    if not isinstance(proposals, list):
+        raise ValueError("Review proposals must be an array")
+    references = [validate(proposal, worktree, sha) for proposal in proposals]
     return decision, receipt, references
 
 
@@ -262,8 +264,6 @@ def reconcile(state):
                 raise RuntimeError("The previously published review Issue is missing a required label")
             publication = {"url": item["url"], "day": pending["day"], "check": pending.get("check", "product")}
             state["published"][pending["topic"]] = publication
-            if pending.get("check", "product") == "product" and "base_sha" in pending:
-                state["last_reviewed_sha"] = pending["base_sha"]
             state.pop("pending")
             save(STATE, state)
             return
@@ -281,9 +281,6 @@ def publish(proposal, sha, references, state, day, check):
     title = f"[优化] {proposal['title'].strip()}"
     if topic in state["published"]:
         return {"status": "already-published", "url": state["published"][topic]["url"]}
-    if any(entry["day"] == day and entry.get("check", "product") == check
-           for entry in state["published"].values()):
-        return {"status": "daily-limit"}
     for existing in list_issues() + list_issues("closed"):
         if marker in existing["body"] or existing["title"].strip().casefold() == title.casefold():
             return {"status": "already-filed", "url": existing["url"]}
@@ -316,8 +313,6 @@ def publish(proposal, sha, references, state, day, check):
             or not has_labels(issue, PUBLICATION_LABELS)):
         raise RuntimeError("Published Issue did not match the stored proposal")
     state["published"][topic] = {"url": url, "day": day, "check": check}
-    if check == "product":
-        state["last_reviewed_sha"] = sha
     state.pop("pending")
     save(STATE, state)
     return {"status": "published", "url": url}
@@ -355,17 +350,28 @@ def run_review(*, check="product", dry_run=False):
                 record["result"] = {"status": "failed"}
                 save(receipt, record)
             raise
-        proposal = decision["proposal"]
-        if proposal is None:
-            result = {"status": "no-proposal"}
-        elif dry_run:
-            result = {"status": "dry-run", "title": proposal["title"]}
-        else:
-            result = publish(proposal, sha, references, state, day, check)
-        if check == "product" and not dry_run and result["status"] not in ("source-advanced", "published"):
+        proposals = decision["proposals"]
+        results = []
+        result = {"status": "no-proposal", "proposals": results}
+        record.update(worktree=worktree, decision=decision, result=result, references=references)
+        for proposal, sources in zip(proposals, references, strict=True):
+            try:
+                outcome = {"status": "dry-run"} if dry_run else publish(proposal, sha, sources, state, day, check)
+            except Exception:
+                result["status"] = "failed"
+                results.append({"topic": proposal["topic"], "title": proposal["title"], "status": "failed"})
+                save(receipt, record)
+                raise
+            results.append({"topic": proposal["topic"], "title": proposal["title"], **outcome})
+            if outcome["status"] == "source-advanced":
+                result["status"] = "source-advanced"
+                break
+            if result["status"] != "published":
+                result["status"] = outcome["status"]
+            save(receipt, record)
+        if check == "product" and not dry_run and result["status"] != "source-advanced":
             state["last_reviewed_sha"] = sha
             save(STATE, state)
-        record.update(worktree=worktree, decision=decision, result=result, references=references)
         save(receipt, record)
         return {**result, "thread_id": record["thread_id"]}
 

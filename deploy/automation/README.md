@@ -23,8 +23,10 @@ checkout to the verified source commit, and opens a persistent chat through
 the shared App Server. The real task is the first turn. The same
 revision is eligible each day because evidence can change between runs. Codex
 uses both open and closed issues to identify existing proposals. The publisher
-validates source locations against the pinned commit, rechecks the branch tip
-and duplicates, and limits each review to one Issue per day.
+validates source locations against the pinned commit and rechecks the branch tip
+and duplicates before each publication. Codex chooses how many independent
+findings warrant Issues, including zero. The review receipt records the
+publication outcome for each attempted proposal.
 
 ## Build and configure
 

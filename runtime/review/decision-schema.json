@@ -4,52 +4,48 @@
     "observation": {
       "type": "string"
     },
-    "proposal": {
-      "anyOf": [
-        {
-          "type": "object",
-          "properties": {
-            "topic": {
-              "type": "string"
-            },
-            "title": {
-              "type": "string"
-            },
-            "finding": {
-              "type": "string"
-            },
-            "change": {
-              "type": "string"
-            },
-            "acceptance": {
-              "type": "string"
-            },
-            "references": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
-            }
+    "proposals": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "topic": {
+            "type": "string"
           },
-          "required": [
-            "topic",
-            "title",
-            "finding",
-            "change",
-            "acceptance",
-            "references"
-          ],
-          "additionalProperties": false
+          "title": {
+            "type": "string"
+          },
+          "finding": {
+            "type": "string"
+          },
+          "change": {
+            "type": "string"
+          },
+          "acceptance": {
+            "type": "string"
+          },
+          "references": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
         },
-        {
-          "type": "null"
-        }
-      ]
+        "required": [
+          "topic",
+          "title",
+          "finding",
+          "change",
+          "acceptance",
+          "references"
+        ],
+        "additionalProperties": false
+      }
     }
   },
   "required": [
     "observation",
-    "proposal"
+    "proposals"
   ],
   "additionalProperties": false
 }
