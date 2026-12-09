@@ -122,6 +122,7 @@ class ReviewAutomationTest(unittest.TestCase):
             review.save(root / "last-run.json", {"sources": {"base": sha}, "result": {"status": "published"}})
             context = {"sources": {"base": sha}}
             decision = {"observation": "Checked", "proposal": None}
+
             def answer(context, check, title, bind):
                 bind(f"thread-{check}")
                 return decision, {}, []
@@ -129,7 +130,7 @@ class ReviewAutomationTest(unittest.TestCase):
             with (patch.multiple(review, REPO="example/project", STATE_DIRECTORY=root, STATE=root / "state.json"),
                   patch.object(review, "branch_sha", return_value=sha),
                   patch.object(review, "collect_context", return_value=context),
-                  patch.object(review, "ask_codex", return_value=(decision, {}, [])) as codex):
+                  patch.object(review, "ask_codex", side_effect=answer) as codex):
                 self.assertEqual(review.run_review(check="skills-docs"),
                                  {"status": "no-proposal", "thread_id": "thread-skills-docs"})
                 self.assertEqual(review.run_review(check="tests"),
