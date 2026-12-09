@@ -1,0 +1,144 @@
+"""Local JSON-RPC client for the Codex daemon shared with IssueRelay."""
+
+import asyncio
+from contextlib import asynccontextmanager, suppress
+import json
+from pathlib import Path
+import tomllib
+
+
+REVIEW_TITLE_PREFIX = "Software Factory · "
+
+
+class AppServerError(RuntimeError):
+    pass
+
+
+class AppServer:
+    def __init__(self, process):
+        self.process = process
+        self.counter = 0
+
+    async def send(self, payload):
+        self.process.stdin.write(json.dumps(payload).encode() + b"\n")
+        await self.process.stdin.drain()
+
+    async def receive(self):
+        while line := await self.process.stdout.readline():
+            message = json.loads(line)
+            if "id" in message and "method" in message:
+                await self.send({"id": message["id"], "error": {"code": -32601, "message": "Review client is noninteractive"}})
+                continue
+            return message
+        raise AppServerError("Shared Codex connection closed")
+
+    async def request(self, method, params, on_event=None):
+        self.counter += 1
+        request_id = self.counter
+        await self.send({"id": request_id, "method": method, "params": params})
+        while True:
+            message = await self.receive()
+            if message.get("id") == request_id:
+                if "error" in message:
+                    raise AppServerError(f"{method}: {message['error'].get('message', 'request failed')}")
+                return message["result"]
+            if on_event is not None:
+                on_event(message)
+
+
+@asynccontextmanager
+async def connect(codex, socket):
+    if not Path(socket).is_absolute():
+        raise ValueError("Configure an absolute shared Codex socket")
+    process = await asyncio.create_subprocess_exec(
+        codex, "app-server", "proxy", "--sock", socket,
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL, limit=16 * 1024 * 1024,
+    )
+    try:
+        client = AppServer(process)
+        await asyncio.wait_for(client.request("initialize", {
+            "clientInfo": {"name": "software_factory_review", "version": "1"},
+        }), timeout=15)
+        await client.send({"method": "initialized"})
+        yield client
+    finally:
+        if process.returncode is None:
+            with suppress(ProcessLookupError):
+                process.terminate()
+        await process.communicate()
+
+
+def turn_settings(home, profile):
+    if not profile:
+        return {}
+    if Path(profile).name != profile or profile in (".", ".."):
+        raise ValueError("Configure a local Codex profile name")
+    config = tomllib.loads((home / f"{profile}.config.toml").read_text())
+    settings = {key: config[name] for key, name in (
+        ("model", "model"), ("effort", "model_reasoning_effort"), ("serviceTier", "service_tier"),
+    ) if name in config}
+    if settings.get("serviceTier") == "default":
+        settings["serviceTier"] = None
+    return settings
+
+
+async def review_turn(codex, socket, project, checkout, title, prompt, schema, settings, bind):
+    async with connect(codex, socket) as client:
+        start = await asyncio.wait_for(client.request("thread/start", {
+            "cwd": str(project), "ephemeral": False, "approvalPolicy": "never", "sandbox": "read-only",
+        }), timeout=15)
+        thread = start["thread"]
+        if thread.get("ephemeral") or thread["cwd"] != str(project):
+            raise AppServerError("Shared Codex did not create a persistent project chat")
+        thread_id = thread["id"]
+        bind(thread_id)
+        await asyncio.wait_for(client.request("thread/name/set", {
+            "threadId": thread_id, "name": REVIEW_TITLE_PREFIX + title,
+        }), timeout=15)
+        turn_id = None
+        last = None
+        completed = None
+
+        def observe(event):
+            nonlocal turn_id, last, completed
+            params = event.get("params") or {}
+            if params.get("threadId") != thread_id:
+                return
+            kind = event.get("method")
+            turn = params.get("turn") or {}
+            if kind == "turn/started" and turn_id is None:
+                turn_id = turn["id"]
+            if not turn_id or (params.get("turnId") or turn.get("id")) != turn_id:
+                return
+            if kind == "item/completed" and params["item"]["type"] == "agentMessage":
+                last = params["item"]["text"]
+            if kind == "turn/completed":
+                completed = turn["status"]
+
+        async def execute():
+            nonlocal turn_id
+            response = await client.request("turn/start", {
+                **settings, "threadId": thread_id, "cwd": str(checkout), "approvalPolicy": "never",
+                "sandboxPolicy": {"type": "workspaceWrite", "networkAccess": True, "writableRoots": [str(checkout)]},
+                "input": [{"type": "text", "text": prompt}], "outputSchema": schema,
+            }, on_event=observe)
+            returned_id = response["turn"]["id"]
+            if turn_id and turn_id != returned_id:
+                raise AppServerError("Shared Codex returned a different turn")
+            turn_id = returned_id
+            while completed is None:
+                observe(await client.receive())
+
+        try:
+            await asyncio.wait_for(execute(), timeout=600)
+        except TimeoutError:
+            if turn_id and completed is None:
+                with suppress(AppServerError, TimeoutError):
+                    await asyncio.wait_for(client.request("turn/interrupt", {
+                        "threadId": thread_id, "turnId": turn_id,
+                    }), timeout=10)
+            raise
+        if completed != "completed" or not last:
+            raise AppServerError(f"Shared Codex turn ended {completed} without a final reply")
+        return json.loads(last)

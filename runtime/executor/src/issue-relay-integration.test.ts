@@ -8,6 +8,15 @@ import { testVerification } from './issue-relay-test-fixtures.ts';
 import { run, Store } from './issue-relay-core.ts';
 import { integrateTask } from './issue-relay-integration.ts';
 import type { Config, Job, Runner } from './issue-relay-core.ts';
+import { visibleRegisteredWorktrees } from './issue-relay-workspace.ts';
+
+test('registered worktrees only include paths visible to the worker', t => {
+  const checkout = fs.mkdtempSync(path.join(os.tmpdir(), 'issue-relay-visible-'));
+  t.after(() => fs.rmdirSync(checkout));
+  const outsideWorker = path.join(checkout, 'unmounted', 'another-checkout');
+  const listing = `worktree ${outsideWorker}\0HEAD stale\0\0worktree ${checkout}\0HEAD current\0\0`;
+  assert.deepEqual(visibleRegisteredWorktrees(listing), [fs.realpathSync(checkout)]);
+});
 
 async function fixture(t: any, withUpstreamChanges = false) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'issue-relay-merge-'));

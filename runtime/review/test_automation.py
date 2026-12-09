@@ -8,25 +8,19 @@ from zoneinfo import ZoneInfo
 
 import review
 from review_queue import enqueue, run_pending
+from shared_codex import turn_settings
 from workflow_history import collect_workflow_history, recent_project_chats, workflow_areas
 
 
 class ReviewAutomationTest(unittest.TestCase):
-    def test_review_exec_uses_the_shared_codex_profile_when_configured(self):
-        decision = {"observation": "Profile check", "proposal": None}
+    def test_profile_supplies_model_effort_and_explicit_standard_speed(self):
         with tempfile.TemporaryDirectory() as directory:
-            worktree = Path(directory) / "checkout"
-            review.save(worktree.parent / "decision.json", decision)
-            for profile in ("software-factory-review", None):
-                with (self.subTest(profile=profile), patch.object(review, "CODEX_PROFILE", profile),
-                      patch.object(review, "command") as command):
-                    self.assertEqual(review.run_codex(worktree, "Review fixture"), decision)
-                    argv, = command.call_args.args
-                    if profile:
-                        self.assertEqual(argv[-3:], ["--profile", profile, "-"])
-                    else:
-                        self.assertNotIn("--profile", argv)
-                    self.assertEqual(command.call_args.kwargs["input_text"], "Review fixture")
+            home = Path(directory)
+            (home / "review.config.toml").write_text(
+                'model = "gpt-6.2-sol"\nmodel_reasoning_effort = "ultra"\nservice_tier = "default"\n')
+            self.assertEqual(turn_settings(home, "review"),
+                             {"model": "gpt-6.2-sol", "effort": "ultra", "serviceTier": None})
+            self.assertEqual(turn_settings(home, None), {})
 
     def test_history_context_is_included_only_in_the_workflow_review(self):
         repo = {"full_name": "example/project", "has_issues": True, "default_branch": "main"}
@@ -36,10 +30,11 @@ class ReviewAutomationTest(unittest.TestCase):
               patch.dict(review.os.environ, {"SOFTWARE_FACTORY_GITHUB_LOGIN": ""}),
               patch.object(review, "api", return_value=repo),
               patch.object(review, "list_issues", return_value=[]),
+              patch.object(review, "shared_socket", return_value="/socket"),
               patch.object(review, "collect_workflow_history", return_value=aggregate) as history):
             self.assertEqual(review.collect_context("a" * 40, "skills-docs")["workflow_history"], aggregate)
             self.assertNotIn("workflow_history", review.collect_context("a" * 40, "product"))
-            history.assert_called_once_with(review.CODEX, "/checkout", "example/project", review.git)
+            history.assert_called_once_with(review.CODEX, "/socket", "/checkout", "example/project", review.git)
 
     def test_history_restricts_chats_to_the_named_repository_and_worktrees(self):
         chat = {"id": "ok", "cwd": "/project/worktree", "updatedAt": 100,
@@ -48,14 +43,14 @@ class ReviewAutomationTest(unittest.TestCase):
             chat, {**chat, "cwd": "/project/worktree-other"},
             {**chat, "gitInfo": {"originUrl": "https://github.com/example/project-other"}},
             {**chat, "gitInfo": {}}, {**chat, "updatedAt": 49},
-            {**chat, "ephemeral": True}, {**chat, "forkedFromId": "ok"},
+            {**chat, "ephemeral": True}, {**chat, "name": "Software Factory · review"}, {**chat, "forkedFromId": "ok"},
         ]
         self.assertEqual(recent_project_chats(threads, ["/project/worktree"], "example/project", 50), [chat])
         with patch("workflow_history.read_history") as app_server:
-            self.assertEqual(collect_workflow_history("codex", None, "example/project", None),
+            self.assertEqual(collect_workflow_history("codex", "/socket", None, "example/project", None),
                              {"status": "disabled"})
             self.assertEqual(
-                collect_workflow_history("codex", "/project/worktree", "example/project",
+                collect_workflow_history("codex", "/socket", "/project/worktree", "example/project",
                                          lambda *args: "https://github.com/example/project-other"),
                 {"status": "unavailable"},
             )
@@ -127,17 +122,24 @@ class ReviewAutomationTest(unittest.TestCase):
             review.save(root / "last-run.json", {"sources": {"base": sha}, "result": {"status": "published"}})
             context = {"sources": {"base": sha}}
             decision = {"observation": "Checked", "proposal": None}
+            def answer(context, check, title, bind):
+                bind(f"thread-{check}")
+                return decision, {}, []
+
             with (patch.multiple(review, REPO="example/project", STATE_DIRECTORY=root, STATE=root / "state.json"),
                   patch.object(review, "branch_sha", return_value=sha),
                   patch.object(review, "collect_context", return_value=context),
                   patch.object(review, "ask_codex", return_value=(decision, {}, [])) as codex):
-                self.assertEqual(review.run_review(check="skills-docs"), {"status": "no-proposal"})
-                self.assertEqual(review.run_review(check="tests"), {"status": "no-proposal"})
-                self.assertEqual([call.args for call in codex.call_args_list],
+                self.assertEqual(review.run_review(check="skills-docs"),
+                                 {"status": "no-proposal", "thread_id": "thread-skills-docs"})
+                self.assertEqual(review.run_review(check="tests"),
+                                 {"status": "no-proposal", "thread_id": "thread-tests"})
+                self.assertEqual([call.args[:2] for call in codex.call_args_list],
                                  [(context, "skills-docs"), (context, "tests")])
             for check in ("skills-docs", "tests"):
                 receipt = json.loads((root / f"last-run-{check}.json").read_text())
                 self.assertEqual(receipt["check"], check)
+                self.assertEqual(receipt["thread_id"], f"thread-{check}")
                 self.assertEqual(receipt["decision"], decision)
 
     def test_branch_advance_does_not_publish(self):

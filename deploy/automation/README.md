@@ -15,7 +15,8 @@ checkout pinned to that commit. The default schedule uses Asia/Shanghai.
 | 02:40 | Skills, documentation, and development workflow |
 | 05:00 | Tests and CI |
 
-Each review records the evidence it checked in its local receipt. The same
+Each review starts a named, persistent project chat on the shared Codex App
+Server and records its thread ID and evidence in the local receipt. The same
 revision is eligible each day because evidence can change between runs. Codex
 uses both open and closed issues to identify existing proposals. The publisher
 validates source locations against the pinned commit, rechecks the branch tip
@@ -43,7 +44,11 @@ Set `SOFTWARE_FACTORY_REPOSITORY`, `SOFTWARE_FACTORY_BASE_BRANCH`,
 in the systemd environment file. Keep state and queue paths outside Git.
 Set `SOFTWARE_FACTORY_GITHUB_LOGIN` to pin the expected GitHub account and
 `SOFTWARE_FACTORY_GH` or `SOFTWARE_FACTORY_CODEX` if either binary is outside
-the service PATH. The default time zone is `Asia/Shanghai`. If changed, update
+the service PATH. Set `SOFTWARE_FACTORY_ISSUE_EXECUTOR_CONFIG` to the IssueRelay
+configuration file so both services use the same `sharedDaemonSocket`.
+Set `SOFTWARE_FACTORY_CODEX_PROJECT_DIR` to the local checkout of the configured
+repository so review chats are displayed under that project.
+The default time zone is `Asia/Shanghai`. If changed, update
 the CronJobs and `SOFTWARE_FACTORY_REVIEW_TIME_ZONE`.
 
 Set `SOFTWARE_FACTORY_CODEX_PROFILE` to a Codex profile name to select the
@@ -58,9 +63,8 @@ model_reasoning_effort = "ultra"
 service_tier = "default"
 ```
 
-Set `SOFTWARE_FACTORY_CODEX_PROJECT_DIR` to the local checkout of the configured
-repository to include Codex workflow signals in the 02:40 review. The host
-samples up to 12 recent project chats through the local Codex App Server.
+For the 02:40 review, the host samples up to 12 recent project chats through
+the same Codex App Server and excludes previous automated review chats.
 It checks exact working directories and GitHub origins, and passes only
 aggregate counts of recurring workflow topics to the reviewer. The reviewer
 verifies any finding in the repository before proposing an Issue.

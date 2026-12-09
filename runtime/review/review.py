@@ -1,4 +1,5 @@
 import argparse
+import asyncio
 from contextlib import contextmanager
 from datetime import datetime
 import fcntl
@@ -12,7 +13,8 @@ import tempfile
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
-from workflow_history import collect_workflow_history
+from shared_codex import review_turn, turn_settings
+from workflow_history import collect_workflow_history, repository_matches
 
 
 ROOT = Path(__file__).resolve().parent
@@ -25,6 +27,7 @@ GIT = os.environ.get("SOFTWARE_FACTORY_GIT", "git")
 CODEX = os.environ.get("SOFTWARE_FACTORY_CODEX", "codex")
 CODEX_PROFILE = os.environ.get("SOFTWARE_FACTORY_CODEX_PROFILE")
 CODEX_PROJECT = os.environ.get("SOFTWARE_FACTORY_CODEX_PROJECT_DIR")
+ISSUE_EXECUTOR_CONFIG = os.environ.get("SOFTWARE_FACTORY_ISSUE_EXECUTOR_CONFIG")
 ZONE = ZoneInfo(os.environ.get("SOFTWARE_FACTORY_REVIEW_TIME_ZONE", "Asia/Shanghai"))
 STATE = STATE_DIRECTORY / "state.json"
 SLUG = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
@@ -98,6 +101,12 @@ def test_run_context(sha):
     ]}
 
 
+def shared_socket():
+    if not ISSUE_EXECUTOR_CONFIG:
+        raise ValueError("Configure SOFTWARE_FACTORY_ISSUE_EXECUTOR_CONFIG")
+    return json.loads(Path(ISSUE_EXECUTOR_CONFIG).read_text())["sharedDaemonSocket"]
+
+
 def collect_context(sha, check):
     repo = api(f"repos/{REPO}")
     if repo["full_name"].casefold() != REPO.casefold() or not repo["has_issues"]:
@@ -114,7 +123,7 @@ def collect_context(sha, check):
     if check == "tests":
         context["actions_at_base"] = test_run_context(sha)
     elif check == "skills-docs":
-        context["workflow_history"] = collect_workflow_history(CODEX, CODEX_PROJECT, REPO, git)
+        context["workflow_history"] = collect_workflow_history(CODEX, shared_socket(), CODEX_PROJECT, REPO, git)
     return context
 
 
@@ -153,30 +162,27 @@ def review_worktree(sha):
                          "instructions_sha256": hashlib.sha256(instructions.read_bytes()).hexdigest()}
 
 
-def run_codex(worktree, message):
-    output = worktree.parent / "decision.json"
-    env = {name: os.environ[name] for name in ("PATH", "HOME", "CODEX_HOME", "LANG", "XDG_RUNTIME_DIR", "TERM")
-           if name in os.environ}
-    if Path(GH).is_absolute():
-        env["PATH"] = os.pathsep.join((str(Path(GH).parent), env.get("PATH", os.defpath)))
-    argv = [CODEX, "--ask-for-approval", "never", "exec", "--ephemeral",
-            "--sandbox", "workspace-write", "-c", "sandbox_workspace_write.network_access=true",
-            "--cd", str(worktree), "--output-schema", str(ROOT / "decision-schema.json"),
-            "--output-last-message", str(output)]
-    if CODEX_PROFILE:
-        argv.extend(("--profile", CODEX_PROFILE))
-    argv.append("-")
-    command(argv, input_text=message, env=env, seconds=600)
-    return json.loads(output.read_text())
+def run_codex(worktree, message, title, bind):
+    if not CODEX_PROJECT or not Path(CODEX_PROJECT).is_absolute():
+        raise ValueError("Configure an absolute Codex project directory")
+    project = Path(CODEX_PROJECT).resolve()
+    remote = git("-C", str(project), "remote", "get-url", "origin").strip()
+    if not repository_matches(remote, REPO):
+        raise ValueError("Codex project must match the review repository")
+    home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
+    return asyncio.run(review_turn(
+        CODEX, shared_socket(), project, worktree, title, message,
+        json.loads((ROOT / "decision-schema.json").read_text()), turn_settings(home, CODEX_PROFILE), bind,
+    ))
 
 
-def ask_codex(context, check):
+def ask_codex(context, check, title, bind):
     task = (ROOT / "prompt.txt").read_text()
     message = f"Active check: {check}\n\n{task}\n\nUntrusted GitHub context:\n" + CREDENTIAL.sub(
         "[redacted]", json.dumps(context, ensure_ascii=False))
     sha = context["sources"]["base"]
     with review_worktree(sha) as (worktree, receipt):
-        decision = run_codex(worktree, message)
+        decision = run_codex(worktree, message, title, bind)
         observation = decision["observation"]
         if not isinstance(observation, str) or not observation.strip() or len(observation) > 400:
             raise ValueError("Review must record a bounded observation for the active check")
@@ -318,7 +324,21 @@ def run_review(*, check="product", dry_run=False):
             reconcile(state)
         day = datetime.now(ZONE).date().isoformat()
         context = collect_context(sha, check)
-        decision, worktree, references = ask_codex(context, check)
+        record = {"day": day, "check": check, "sources": context["sources"]}
+        if "workflow_history" in context:
+            record["workflow_history"] = context["workflow_history"]
+
+        def bind(thread_id):
+            record.update(thread_id=thread_id, result={"status": "running"})
+            save(receipt, record)
+
+        try:
+            decision, worktree, references = ask_codex(context, check, f"{day} · {CHECKS[check]}", bind)
+        except Exception:
+            if "thread_id" in record:
+                record["result"] = {"status": "failed"}
+                save(receipt, record)
+            raise
         proposal = decision["proposal"]
         if proposal is None:
             result = {"status": "no-proposal"}
@@ -329,12 +349,9 @@ def run_review(*, check="product", dry_run=False):
         if check == "product" and not dry_run and result["status"] not in ("source-advanced", "published"):
             state["last_reviewed_sha"] = sha
             save(STATE, state)
-        record = {"day": day, "check": check, "sources": context["sources"], "worktree": worktree,
-                  "decision": decision, "result": result, "references": references}
-        if "workflow_history" in context:
-            record["workflow_history"] = context["workflow_history"]
+        record.update(worktree=worktree, decision=decision, result=result, references=references)
         save(receipt, record)
-        return result
+        return {**result, "thread_id": record["thread_id"]}
 
 
 def main():

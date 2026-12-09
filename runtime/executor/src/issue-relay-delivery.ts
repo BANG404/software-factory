@@ -13,7 +13,7 @@ import { changedLines, coverageDiffArgs } from './issue-relay-diff-coverage.ts';
 import { publishEvidence } from './issue-relay-publication.ts';
 import { attachGitHubEvidence } from './issue-relay-github-attachments.ts';
 import { disableAutoMergeBeforePush } from './issue-relay-github-merge.ts';
-import { withIssueResultFile, workspaceSnapshot } from './issue-relay-workspace.ts';
+import { visibleRegisteredWorktrees, withIssueResultFile, workspaceSnapshot } from './issue-relay-workspace.ts';
 import { completeIssue, markGitHubIssueActive } from './issue-relay-issue-state.ts';
 import { withDeliveryCommand } from './issue-relay-session-delivery.ts';
 import type { AskDeliveryAgent } from './issue-relay-session-delivery.ts';
@@ -100,8 +100,7 @@ export async function processJob(config: Config, store: Store, job: Job, api: Ap
   // A new round starts at a fresh upstream baseline and keeps the old thread ID.
   if (job.baseSha && !job.worktree && !job.previousPrs?.length) await hydrateWorkspace(config, store, job, runner, signal);
   phase('prepare');
-  const registeredWorktrees = async () => (await git('worktree', 'list', '--porcelain', '-z')).split('\0')
-    .filter(field => field.startsWith('worktree ')).map(field => fs.realpathSync(field.slice(9)));
+  const registeredWorktrees = async () => visibleRegisteredWorktrees(await git('worktree', 'list', '--porcelain', '-z'));
   await repositoryMutex.run(async () => {
     if (!job.baseSha) {
       await git('fetch', '--no-tags', config.upstreamRemote, config.baseBranch);

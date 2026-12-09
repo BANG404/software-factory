@@ -6,7 +6,7 @@ import type { Config, Job, Result, Runner, Store } from './issue-relay-core.ts';
 import { keepLatestMessage, trustedReplyAccounts, validateResult } from './issue-relay-core.ts';
 import { sharedTurn } from './issue-relay-shared.ts';
 import { agentDeliveryPolicy, assertPublicResult, issueSkillPath } from './issue-relay-policy.ts';
-import { withTaskManifest } from './issue-relay-workspace.ts';
+import { visibleRegisteredWorktrees, withTaskManifest } from './issue-relay-workspace.ts';
 import type { IssueResultFile } from './issue-relay-workspace.ts';
 import type { DeliveryCommand } from './issue-relay-session-delivery.ts';
 
@@ -105,7 +105,7 @@ export async function hydrateWorkspace(config: Config, store: Store, job: Job, r
   if (job.worktree || !job.threadId) return;
   const actual = fs.realpathSync(nativeSessionWorkspace(job.threadId));
   const output = await runner('git', ['worktree', 'list', '--porcelain', '-z'], { cwd: config.repositoryPath, signal });
-  const registered = output.split('\0').filter(field => field.startsWith('worktree ')).map(field => fs.realpathSync(field.slice(9)));
+  const registered = visibleRegisteredWorktrees(output);
   if (!registered.includes(actual) || actual === fs.realpathSync(config.repositoryPath) || job.worktreesBefore?.includes(actual)
     || Object.values(store.state.jobs).some(other => other.id !== job.id && (other.worktree === actual || other.integration?.worktree === actual))) {
     throw new Error('Native session returned an unowned worktree');

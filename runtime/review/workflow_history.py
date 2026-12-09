@@ -2,11 +2,11 @@
 
 import asyncio
 from collections import Counter
-from contextlib import suppress
 from datetime import datetime, timedelta, timezone
-import json
 from pathlib import Path
 import re
+
+from shared_codex import AppServerError, REVIEW_TITLE_PREFIX, connect
 
 
 WINDOW_DAYS = 30
@@ -48,6 +48,7 @@ def recent_project_chats(threads, worktrees, repo, cutoff):
     return [thread for thread in threads
             if thread.get("cwd") in worktrees and thread.get("updatedAt", 0) >= cutoff
             and not thread.get("ephemeral") and not thread.get("forkedFromId")
+            and not (thread.get("name") or "").startswith(REVIEW_TITLE_PREFIX)
             and repository_matches((thread.get("gitInfo") or {}).get("originUrl"), repo)][:CHAT_LIMIT]
 
 
@@ -71,66 +72,35 @@ def workflow_areas(turns):
     return areas, friction_areas
 
 
-async def read_history(codex, project, worktrees, repo, cutoff):
-    process = await asyncio.create_subprocess_exec(
-        codex, "app-server", "--listen", "stdio://", cwd=project,
-        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL, limit=4 * 1024 * 1024,
-    )
-    request_id = 0
-
-    async def rpc(method, params, *, notification=False):
-        nonlocal request_id
-        request_id += 1
-        payload = {"method": method, "params": params}
-        if not notification:
-            payload["id"] = request_id
-        process.stdin.write(json.dumps(payload).encode() + b"\n")
-        await process.stdin.drain()
-        if notification:
-            return None
-        while line := await process.stdout.readline():
-            response = json.loads(line)
-            if response.get("id") == request_id and "method" not in response:
-                return response.get("result")
-        raise RuntimeError("Codex history connection closed")
-
-    try:
-        if not await rpc("initialize", {"clientInfo": {"name": "software_factory", "version": "1"}}):
-            return {"status": "unavailable"}
-        await rpc("initialized", {}, notification=True)
-        page = await rpc("thread/list", {
+async def read_history(codex, socket, worktrees, repo, cutoff):
+    async with connect(codex, socket) as client:
+        page = await client.request("thread/list", {
             "cwd": worktrees, "limit": CHAT_LIMIT * 2, "sortKey": "updated_at",
             "modelProviders": [], "sourceKinds": ["cli", "vscode", "appServer"],
             "useStateDbOnly": True,
         })
-        if page is None:
-            return {"status": "unavailable"}
         chats = recent_project_chats(page["data"], worktrees, repo, cutoff)
         counts = Counter()
         friction = Counter()
         sampled = 0
         for chat in chats:
-            turns = await rpc("thread/turns/list", {
-                "threadId": chat["id"], "limit": TURN_LIMIT, "itemsView": "summary",
-            })
-            if turns is not None:
-                sampled += 1
-                areas, friction_areas = workflow_areas(turns["data"])
-                counts.update(areas)
-                friction.update(friction_areas)
+            try:
+                turns = await client.request("thread/turns/list", {
+                    "threadId": chat["id"], "limit": TURN_LIMIT, "itemsView": "summary",
+                })
+            except AppServerError:
+                continue
+            sampled += 1
+            areas, friction_areas = workflow_areas(turns["data"])
+            counts.update(areas)
+            friction.update(friction_areas)
         status = "available" if sampled == len(chats) else "partial"
         return {"status": status, "days": WINDOW_DAYS, "chats_sampled": sampled,
                 "signals": {area: {"chats": count, "friction_chats": friction[area]}
                             for area, count in sorted(counts.items()) if count >= 2}}
-    finally:
-        if process.returncode is None:
-            with suppress(ProcessLookupError):
-                process.terminate()
-        await process.wait()
 
 
-def collect_workflow_history(codex, project, repo, git):
+def collect_workflow_history(codex, socket, project, repo, git):
     if not project:
         return {"status": "disabled"}
     root = Path(project)
@@ -140,6 +110,6 @@ def collect_workflow_history(codex, project, repo, git):
         worktrees = project_worktrees(root, repo, git)
         if not worktrees:
             return {"status": "unavailable"}
-        return asyncio.run(asyncio.wait_for(read_history(codex, root, worktrees, repo, cutoff), timeout=20))
+        return asyncio.run(asyncio.wait_for(read_history(codex, socket, worktrees, repo, cutoff), timeout=20))
     except (OSError, RuntimeError, ValueError, LookupError, TypeError):
         return {"status": "unavailable"}

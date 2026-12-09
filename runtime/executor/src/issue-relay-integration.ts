@@ -6,6 +6,7 @@ import { RepositoryMutex, validateResult } from './issue-relay-core.ts';
 import { assertValidation } from './issue-relay-validation.ts';
 import { changedLines, coverageDiffArgs } from './issue-relay-diff-coverage.ts';
 import type { AskDeliveryAgent } from './issue-relay-session-delivery.ts';
+import { visibleRegisteredWorktrees } from './issue-relay-workspace.ts';
 
 const checkoutMutex = new RepositoryMutex();
 
@@ -75,8 +76,7 @@ async function prepareIntegration(config: Config, store: Store, job: Job, runner
   store.update(job, { phase: 'resolving-integration' });
   const directory = path.join(config.stateDirectory, 'jobs', job.number.toLowerCase());
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const registered = async () => (await git('worktree', 'list', '--porcelain', '-z')).split('\0')
-    .filter(field => field.startsWith('worktree ')).map(field => fs.realpathSync(field.slice(9)));
+  const registered = async () => visibleRegisteredWorktrees(await git('worktree', 'list', '--porcelain', '-z'));
   const existing = job.integration?.baseSha === head ? job.integration : undefined;
   let worktree = existing?.worktree;
   if (!worktree) {

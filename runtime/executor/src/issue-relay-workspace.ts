@@ -6,6 +6,20 @@ import { spawnSync } from 'node:child_process';
 import { resultSchema } from './issue-relay-core.ts';
 import type { Runner } from './issue-relay-core.ts';
 
+export function visibleRegisteredWorktrees(listing: string) {
+  const worktrees: string[] = [];
+  for (const field of listing.split('\0')) {
+    if (!field.startsWith('worktree ')) continue;
+    try {
+      worktrees.push(fs.realpathSync(field.slice(9)));
+    } catch (error) {
+      // A worker's mount namespace can omit unrelated host worktrees.
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+  }
+  return worktrees;
+}
+
 export async function withTaskManifest<T>(task: object, run: (manifestPath: string) => Promise<T>) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'issue-relay-task-'));
   const manifestPath = path.join(directory, 'task.json');
