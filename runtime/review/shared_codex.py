@@ -83,14 +83,14 @@ def turn_settings(home, profile):
     return settings
 
 
-async def review_turn(node, socket, project, checkout, title, prompt, schema, settings, bind):
+async def review_turn(node, socket, checkout, title, prompt, schema, settings, bind):
     async with connect(node, socket) as client:
         start = await asyncio.wait_for(client.request("thread/start", {
-            "cwd": str(project), "ephemeral": False, "approvalPolicy": "never", "sandbox": "read-only",
+            "cwd": str(checkout), "ephemeral": False, "approvalPolicy": "never", "sandbox": "read-only",
         }), timeout=15)
         thread = start["thread"]
-        if thread.get("ephemeral") or thread["cwd"] != str(project):
-            raise AppServerError("Shared Codex did not create a persistent project chat")
+        if thread.get("ephemeral") or thread["cwd"] != str(checkout):
+            raise AppServerError("Shared Codex did not create a persistent review chat in its worktree")
         thread_id = thread["id"]
         bind(thread_id)
         await asyncio.wait_for(client.request("thread/name/set", {

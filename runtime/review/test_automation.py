@@ -13,6 +13,39 @@ from workflow_history import collect_workflow_history, recent_project_chats, wor
 
 
 class ReviewAutomationTest(unittest.TestCase):
+    def test_pinned_review_reuses_clean_worktree_and_preserves_local_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = root / "project"
+            project.mkdir()
+            args = ("-C", str(project))
+            git = review.git
+            git(*args, "init", "--quiet", "--template=")
+            git(*args, "remote", "add", "origin", "https://github.com/example/project")
+            (project / "AGENTS.md").write_text("Use project guidance.\n")
+            git(*args, "add", "AGENTS.md")
+            git(*args, "-c", "user.name=Test", "-c", "user.email=test@example.test",
+                "-c", "commit.gpgsign=false", "commit", "-qm", "Add guidance")
+            sha = git(*args, "rev-parse", "HEAD").strip()
+
+            def local_git(*params):
+                if params[2] == "fetch":
+                    self.assertEqual(params[-1], sha)
+                    return ""
+                return git(*params)
+
+            with (patch.object(Path, "home", return_value=root),
+                  patch.multiple(review, CODEX_PROJECT=str(project), REPO="example/project", git=local_git)):
+                worktree, receipt = review.review_worktree(sha, "product")
+                self.assertEqual(receipt["sha"], sha)
+                self.assertEqual(review.review_worktree(sha, "product")[0], worktree)
+                local_file = worktree / "operator-notes.txt"
+                local_file.write_text("Keep my notes.")
+                replacement, _ = review.review_worktree(sha, "product")
+                self.assertNotEqual(replacement, worktree)
+                self.assertEqual(local_file.read_text(), "Keep my notes.")
+                self.assertEqual(git(*args, "status", "--porcelain").strip(), "")
+
     def test_profile_supplies_model_effort_and_explicit_standard_speed(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
@@ -123,7 +156,7 @@ class ReviewAutomationTest(unittest.TestCase):
             context = {"sources": {"base": sha}}
             decision = {"observation": "Checked", "proposal": None}
 
-            def answer(context, check, title, bind):
+            def answer(context, check, title, bind, dry_run):
                 bind(f"thread-{check}")
                 return decision, {}, []
 

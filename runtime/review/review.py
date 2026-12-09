@@ -1,6 +1,5 @@
 import argparse
 import asyncio
-from contextlib import contextmanager
 from datetime import datetime
 import fcntl
 import hashlib
@@ -136,58 +135,74 @@ def git(*args):
     ], env=env, seconds=180)
 
 
-@contextmanager
-def review_worktree(sha):
-    if not SHA.fullmatch(sha):
-        raise ValueError("Invalid review worktree base")
-    with tempfile.TemporaryDirectory(prefix="factory-codex-review-") as temporary:
-        directory = Path(temporary)
-        seed = directory / "source.git"
-        worktree = directory / "checkout"
-        git("init", "--bare", "--template=", str(seed))
-        seed_git = ("-C", str(seed))
-        git(*seed_git, "remote", "add", "origin", BASE + ".git")
-        git(*seed_git, "fetch", "--no-tags", "--depth=1", "origin", sha)
-        git(*seed_git, "worktree", "add", "--detach", str(worktree), sha)
-        working_git = ("-C", str(worktree))
-        if (git(*working_git, "rev-parse", "HEAD").strip() != sha
-                or git(*working_git, "remote", "get-url", "origin").strip() != BASE + ".git"
-                or git(*working_git, "status", "--porcelain").strip()):
-            raise RuntimeError("Review worktree does not match the recorded alpha commit")
-        instructions = next((path for path in (worktree / "AGENTS.override.md", worktree / "AGENTS.md")
-                             if path.is_file() and not path.is_symlink() and path.stat().st_size > 0), None)
-        if instructions is None:
-            raise RuntimeError("Review worktree has no regular root AGENTS instructions")
-        yield worktree, {"sha": sha, "instructions": instructions.name,
-                         "instructions_sha256": hashlib.sha256(instructions.read_bytes()).hexdigest()}
-
-
-def run_codex(worktree, message, title, bind):
+def codex_project():
     if not CODEX_PROJECT or not Path(CODEX_PROJECT).is_absolute():
         raise ValueError("Configure an absolute Codex project directory")
     project = Path(CODEX_PROJECT).resolve()
     remote = git("-C", str(project), "remote", "get-url", "origin").strip()
     if not repository_matches(remote, REPO):
         raise ValueError("Codex project must match the review repository")
+    return project
+
+
+def review_worktree(sha, check, *, dry_run=False):
+    if not SHA.fullmatch(sha) or check not in CHECKS:
+        raise ValueError("Invalid review worktree base or check")
+    project = codex_project()
+    project_git = ("-C", str(project))
+    common_dir = git(*project_git, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()
+    git(*project_git, "fetch", "--no-tags", "--no-write-fetch-head", "origin", sha)
+
+    worktrees = Path.home() / ".codex" / "worktrees"
+    worktrees.mkdir(mode=0o700, parents=True, exist_ok=True)
+    slot = f"software-factory-review-{check}" + ("-preview" if dry_run else "")
+    parent = worktrees / slot
+    parent.mkdir(mode=0o700, exist_ok=True)
+    worktree = parent / project.name
+    if worktree.exists():
+        args = ("-C", str(worktree))
+        if (worktree.is_symlink()
+                or git(*args, "rev-parse", "--path-format=absolute", "--git-common-dir").strip() != common_dir):
+            raise ValueError("Review worktree is outside the configured repository")
+        if (git(*args, "branch", "--show-current").strip()
+                or git(*args, "status", "--porcelain", "--ignored=matching").strip()):
+            parent = Path(tempfile.mkdtemp(prefix=slot + "-", dir=worktrees))
+            worktree = parent / project.name
+        else:
+            git(*args, "switch", "--detach", sha)
+    if not worktree.exists():
+        git(*project_git, "worktree", "add", "--detach", str(worktree), sha)
+    args = ("-C", str(worktree))
+    if git(*args, "rev-parse", "HEAD").strip() != sha or git(*args, "status", "--porcelain").strip():
+        raise RuntimeError("Review worktree does not match the recorded alpha commit")
+    instructions = next((file for name in ("AGENTS.override.md", "AGENTS.md") if
+                         (file := worktree / name).is_file() and not file.is_symlink() and file.stat().st_size), None)
+    if instructions is None:
+        raise RuntimeError("Review worktree has no regular root AGENTS instructions")
+    return worktree, {"sha": sha, "instructions": instructions.name,
+                      "instructions_sha256": hashlib.sha256(instructions.read_bytes()).hexdigest()}
+
+
+def run_codex(worktree, message, title, bind):
     home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
     return asyncio.run(review_turn(
-        NODE, shared_socket(), project, worktree, title, message,
+        NODE, shared_socket(), worktree, title, message,
         json.loads((ROOT / "decision-schema.json").read_text()), turn_settings(home, CODEX_PROFILE), bind,
     ))
 
 
-def ask_codex(context, check, title, bind):
+def ask_codex(context, check, title, bind, dry_run):
     task = (ROOT / "prompt.txt").read_text()
     message = f"Active check: {check}\n\n{task}\n\nUntrusted GitHub context:\n" + CREDENTIAL.sub(
         "[redacted]", json.dumps(context, ensure_ascii=False))
     sha = context["sources"]["base"]
-    with review_worktree(sha) as (worktree, receipt):
-        decision = run_codex(worktree, message, title, bind)
-        observation = decision["observation"]
-        if not isinstance(observation, str) or not observation.strip() or len(observation) > 400:
-            raise ValueError("Review must record a bounded observation for the active check")
-        proposal = decision["proposal"]
-        references = validate(proposal, worktree, sha) if proposal is not None else []
+    worktree, receipt = review_worktree(sha, check, dry_run=dry_run)
+    decision = run_codex(worktree, message, title, bind)
+    observation = decision["observation"]
+    if not isinstance(observation, str) or not observation.strip() or len(observation) > 400:
+        raise ValueError("Review must record a bounded observation for the active check")
+    proposal = decision["proposal"]
+    references = validate(proposal, worktree, sha) if proposal is not None else []
     return decision, receipt, references
 
 
@@ -333,7 +348,7 @@ def run_review(*, check="product", dry_run=False):
             save(receipt, record)
 
         try:
-            decision, worktree, references = ask_codex(context, check, f"{day} · {CHECKS[check]}", bind)
+            decision, worktree, references = ask_codex(context, check, f"{day} · {CHECKS[check]}", bind, dry_run)
         except Exception:
             if "thread_id" in record:
                 record["result"] = {"status": "failed"}

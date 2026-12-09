@@ -7,7 +7,7 @@ Codex worktree tasks, and validates and delivers their pull requests.
 
 Both entry points use GitHub CLI credentials. Each daily review takes the
 current base branch head from GitHub and runs Codex in a writable, temporary
-checkout pinned to that commit. The default schedule uses Asia/Shanghai.
+worktree pinned to that commit. The default schedule uses Asia/Shanghai.
 
 | Time | Review |
 | --- | --- |
@@ -16,7 +16,9 @@ checkout pinned to that commit. The default schedule uses Asia/Shanghai.
 | 05:00 | Tests and CI |
 
 Each review starts a named, persistent project chat on the shared Codex App
-Server and records its thread ID and evidence in the local receipt. The same
+Server and records its thread ID and evidence in the local receipt. Each
+review kind reuses its own clean, detached project worktree. A worktree with
+local changes is preserved and another is created for the review. The same
 revision is eligible each day because evidence can change between runs. Codex
 uses both open and closed issues to identify existing proposals. The publisher
 validates source locations against the pinned commit, rechecks the branch tip
