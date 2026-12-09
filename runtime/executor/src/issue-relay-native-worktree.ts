@@ -65,14 +65,15 @@ async function git(cwd: string, ...args: string[]) {
   return (await exec('git', args, { cwd })).stdout.trim();
 }
 
-function readBinding(request: Request): Binding | undefined {
+function readReceipt(request: Request): Receipt | undefined {
   if (!fs.existsSync(request.receipt)) return;
   const value = JSON.parse(fs.readFileSync(request.receipt, 'utf8')) as Receipt;
   if (value.repository !== request.repository || value.baseSha !== request.baseSha) {
     throw new Error('Native allocation receipt belongs to a different repository or base');
   }
   if (value.status === 'starting') {
-    throw new Error(`Native worktree allocation is awaiting reconciliation${value.threadId ? ` (chat ${value.threadId})` : ''}`);
+    if (!value.threadId || !idPattern.test(value.threadId)) throw new Error('Native worktree allocation is awaiting reconciliation');
+    return value;
   }
   if (value.status !== 'ready' || !idPattern.test(value.threadId) || !safePath(value.worktree)
       || !inside(path.join(request.codexHome, 'worktrees'), value.worktree)) {
@@ -88,8 +89,8 @@ function validate(request: Request) {
 
 export async function allocateNativeWorktree(request: Request, signal?: AbortSignal): Promise<Binding> {
   validate(request);
-  const existing = readBinding(request);
-  if (existing) return existing;
+  const existing = readReceipt(request);
+  if (existing?.status === 'ready') return existing;
   fs.mkdirSync(path.dirname(request.receipt), { recursive: true, mode: 0o700 });
   const common = await git(request.repository, 'rev-parse', '--path-format=absolute', '--git-common-dir');
   const response = await rpc<{ exitCode: number; stderr: string }>(request.endpoint, 'command/exec', {
@@ -100,14 +101,24 @@ export async function allocateNativeWorktree(request: Request, signal?: AbortSig
     ] },
   }, signal);
   if (response.exitCode !== 0) throw new Error(`Native Codex worktree creation failed: ${response.stderr.trim().slice(-650)}`);
-  const binding = readBinding(request);
-  if (!binding) throw new Error('Shared Codex task finished without a native worktree binding');
+  const binding = readReceipt(request);
+  if (binding?.status !== 'ready') throw new Error('Shared Codex task finished without a native worktree binding');
   return binding;
 }
 
 async function allocateOnHost(request: Request) {
   validate(request);
-  if (readBinding(request)) return;
+  const existing = readReceipt(request);
+  if (existing?.status === 'ready') return;
+  if (existing?.threadId) {
+    const history = await rpc<{ data: { status: string }[]; nextCursor: string | null }>(
+      request.endpoint, 'thread/turns/list', { threadId: existing.threadId, limit: 2, itemsView: 'summary' });
+    if (history.data.length !== 1 || history.nextCursor || history.data[0].status !== 'completed') {
+      throw new Error('Native initialization chat is still open or has additional turns');
+    }
+    await bindOnHost(request, existing.threadId);
+    return;
+  }
   if (await git(request.repository, 'status', '--porcelain')) throw new Error('Native Codex requires a clean source checkout');
   await git(request.repository, 'cat-file', '-e', `${request.baseSha}^{commit}`);
   const started: Receipt = { status: 'starting', repository: request.repository, baseSha: request.baseSha };
@@ -140,7 +151,10 @@ async function allocateOnHost(request: Request) {
   }
   if (await completion !== 0 || !started.threadId) throw new Error('Native Codex did not complete worktree initialization');
 
-  const threadId = started.threadId;
+  await bindOnHost(request, started.threadId);
+}
+
+async function bindOnHost(request: Request, threadId: string) {
   const { thread } = await rpc<{ thread: { id: string; cwd: string; ephemeral: boolean } }>(
     request.endpoint, 'thread/read', { threadId, includeTurns: false });
   if (thread.id !== threadId || thread.ephemeral || !safePath(thread.cwd)) throw new Error('Invalid initialization chat from shared Codex');

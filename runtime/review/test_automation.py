@@ -4,6 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+from subprocess import CompletedProcess
 from zoneinfo import ZoneInfo
 
 import review
@@ -26,7 +27,7 @@ class ReviewAutomationTest(unittest.TestCase):
                   patch.object(review, "codex_project", return_value=Path("/project")),
                   patch.object(review, "issue_executor_config", return_value=config),
                   patch.object(review, "git", side_effect=["", sha, "", "", "b" * 40]),
-                  patch.object(review, "command", return_value=json.dumps(binding)) as allocate):
+                  patch.object(review.subprocess, "run", return_value=CompletedProcess([], 0, stdout=json.dumps(binding))) as allocate):
                 actual, thread, receipt = review.review_worktree(sha, "product")
                 self.assertEqual((actual, thread, receipt["sha"]), (worktree, "native-chat", sha))
                 invocation = allocate.call_args.args[0]

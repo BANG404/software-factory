@@ -166,7 +166,11 @@ def review_worktree(sha, check, *, dry_run=False):
         "repository": str(project), "baseSha": sha, "receipt": str(receipts / f"{day}-{check}-{sha}.json"),
     }
     allocator = ROOT.parent / "executor" / "dist" / "issue-relay-native-worktree.js"
-    binding = json.loads(command([NODE, str(allocator), "allocate", json.dumps(request)], seconds=160))
+    allocation = subprocess.run([NODE, str(allocator), "allocate", json.dumps(request)],
+                                cwd=ROOT, text=True, capture_output=True, timeout=160)
+    if allocation.returncode:
+        raise RuntimeError(f"Native worktree allocation failed: {allocation.stderr.strip()[-700:]}")
+    binding = json.loads(allocation.stdout)
     worktree = Path(binding["worktree"])
     args = ("-C", str(worktree))
     if git(*args, "rev-parse", "HEAD").strip() != sha or git(*args, "status", "--porcelain").strip():
