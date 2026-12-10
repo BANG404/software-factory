@@ -31,7 +31,7 @@ STATE = STATE_DIRECTORY / "state.json"
 SLUG = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 SHA = re.compile(r"[0-9a-f]{40}")
 CREDENTIAL = re.compile(
-    r"gh[pousr]_[a-z0-9_]{16,}|github_pat_[a-z0-9_]{16,}|sk-[a-z0-9_-]{16,}|"
+    r"gh[pousr]_[a-z0-9_]{16,}|github_pat_[a-z0-9_]{16,}|\bsk-[a-z0-9_-]{16,}|"
     r"-----begin [a-z ]*private key-----.*?-----end [a-z ]*private key-----",
     re.IGNORECASE | re.DOTALL,
 )
@@ -177,14 +177,28 @@ def ask_codex(sha, check, title, bind, dry_run):
     message = f"Run the `{check}` check.\n\n{task}"
     worktree, allocation, receipt = review_worktree(sha, check, dry_run=dry_run)
     decision = run_codex(worktree, allocation, message, title, bind)
+    try:
+        references = validate_decision(decision, worktree, sha)
+    except ValueError:
+        correction = (
+            "Correct the structured review result from your previous turn. Preserve its evidence and findings "
+            "where they meet the review instructions. Use the manifest path or unscoped name for scoped packages. "
+            "Verify all source paths and lines from the repository root and check each output field. "
+            "Return the complete corrected result."
+        )
+        decision = run_codex(worktree, allocation, correction, title, bind)
+        references = validate_decision(decision, worktree, sha)
+    return decision, receipt, references
+
+
+def validate_decision(decision, worktree, sha):
     observation = decision["observation"]
     if not isinstance(observation, str) or not observation.strip() or len(observation) > 400:
         raise ValueError("Review must record a bounded observation for the active check")
     proposals = decision["proposals"]
     if not isinstance(proposals, list):
         raise ValueError("Review proposals must be an array")
-    references = [validate(proposal, worktree, sha) for proposal in proposals]
-    return decision, receipt, references
+    return [validate(proposal, worktree, sha) for proposal in proposals]
 
 
 def validate(proposal, worktree, sha):

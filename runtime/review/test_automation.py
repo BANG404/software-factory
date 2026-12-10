@@ -136,6 +136,18 @@ class ReviewAutomationTest(unittest.TestCase):
                     prepare.assert_called_with(sha, check, dry_run=False)
                     codex.assert_called_with(worktree, allocation, f"Run the `{check}` check.\n\n{task}", "Review", bind)
 
+    def test_invalid_reply_is_corrected_once_in_the_same_review_session(self):
+        worktree = Path("/worktree")
+        allocation = Path("/receipt")
+        decision = {"observation": "Checked", "proposals": []}
+        invalid = {"observation": "Checked", "proposals": [{"topic": "invalid-title"}]}
+        with (patch.object(review, "review_worktree", return_value=(worktree, allocation, {})),
+              patch.object(review, "run_codex", side_effect=[invalid, decision]) as codex):
+            self.assertEqual(review.ask_codex("a" * 40, "tests", "Review", self.assertIsNotNone, False),
+                             (decision, {}, []))
+        self.assertEqual([call.args[:2] for call in codex.call_args_list], [(worktree, allocation)] * 2)
+        self.assertTrue(codex.call_args.args[2].startswith("Correct the structured review result"))
+
     def test_each_review_in_the_same_shanghai_day_is_queued_once(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -330,7 +342,7 @@ class ReviewAutomationTest(unittest.TestCase):
             worktree = Path(directory)
             git = ("-C", directory)
             review.git(*git, "init", "--quiet", "--template=")
-            source = worktree / "source file.py"
+            source = worktree / "task-attempt-executor file.py"
             source.write_text("\nfirst = True\nsecond = False\n")
             review.git(*git, "add", source.name)
             review.git(*git, "-c", "user.name=Test", "-c", "user.email=test@example.test",
@@ -339,12 +351,12 @@ class ReviewAutomationTest(unittest.TestCase):
             source.write_text("\n" * 10)
             proposal = {"topic": "workspace-performance", "title": "减少画布加载时间",
                         "finding": "发现", "change": "建议", "acceptance": "验收",
-                        "references": ["source file.py#L2-L3"]}
+                        "references": [f"{source.name}#L2-L3"]}
             with patch.object(review, "BASE", "https://github.com/example/project"):
                 self.assertEqual(review.validate(proposal, worktree, sha), [
-                    f"https://github.com/example/project/blob/{sha}/source%20file.py#L2-L3",
+                    f"https://github.com/example/project/blob/{sha}/task-attempt-executor%20file.py#L2-L3",
                 ])
-                for reference in ("../outside#L1", "missing.py#L1", "source file.py#L4"):
+                for reference in ("../outside#L1", "missing.py#L1", f"{source.name}#L4", f"sk-{'a' * 20}#L1"):
                     with self.subTest(reference=reference), self.assertRaises(ValueError):
                         review.validate({**proposal, "references": [reference]}, worktree, sha)
 
