@@ -11,12 +11,11 @@ from zoneinfo import ZoneInfo
 import review
 from review_queue import enqueue, run_pending
 from shared_codex import AppServerError, review_turn, turn_settings
-from workflow_history import collect_workflow_history, recent_project_chats, workflow_areas
 
 
 class ReviewSessionTest(unittest.IsolatedAsyncioTestCase):
     async def test_first_review_turn_uses_the_thread_creation_connection(self):
-        for previous in (None, "empty", "stored", "missing-with-history"):
+        for previous in (None, "empty", "no-rollout", "stored", "missing-with-history"):
             with self.subTest(previous=previous):
                 checkout = Path("/review")
                 thread_id = previous if previous == "stored" else "new"
@@ -28,12 +27,14 @@ class ReviewSessionTest(unittest.IsolatedAsyncioTestCase):
                     if method == "thread/resume":
                         if previous == "stored":
                             return {"thread": thread}
+                        if previous == "no-rollout":
+                            raise AppServerError(f"thread/resume: no rollout found for thread id {previous}")
                         raise AppServerError(
                             f"thread/resume: invalid paginated history lineage for {previous}: missing source rollout"
                         )
                     if method == "thread/read":
                         return {"thread": {**thread, "status": {"type": "notLoaded"},
-                                           "preview": "" if previous == "empty" else "Started"}}
+                                           "preview": "Started" if previous == "missing-with-history" else ""}}
                     if method == "thread/start":
                         self.assertEqual(params["historyMode"], "paginated")
                         return {"thread": {**thread, "id": "new"}}
@@ -71,6 +72,7 @@ class ReviewSessionTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(methods, {
                     None: ["thread/start", "thread/name/set", "turn/start"],
                     "empty": ["thread/resume", "thread/read", "thread/start", "thread/name/set", "turn/start"],
+                    "no-rollout": ["thread/resume", "thread/read", "thread/start", "thread/name/set", "turn/start"],
                     "stored": ["thread/resume", "thread/name/set", "turn/start"],
                     "missing-with-history": ["thread/resume", "thread/read"],
                 }[previous])
@@ -116,54 +118,23 @@ class ReviewAutomationTest(unittest.TestCase):
                              {"model": "gpt-6.2-sol", "effort": "ultra", "serviceTier": None})
             self.assertEqual(turn_settings(home, None), {})
 
-    def test_history_context_is_included_only_in_the_workflow_review(self):
-        repo = {"full_name": "example/project", "has_issues": True, "default_branch": "main"}
-        aggregate = {"status": "available", "chats_sampled": 3,
-                     "signals": {"ci_wait_and_retry": {"chats": 2, "friction_chats": 1}}}
-        with (patch.multiple(review, REPO="example/project", CODEX_PROJECT="/checkout"),
-              patch.dict(review.os.environ, {"SOFTWARE_FACTORY_GITHUB_LOGIN": ""}),
-              patch.object(review, "api", return_value=repo),
-              patch.object(review, "list_issues", return_value=[]),
-              patch.object(review, "shared_socket", return_value="/socket"),
-              patch.object(review, "collect_workflow_history", return_value=aggregate) as history):
-            self.assertEqual(review.collect_context("a" * 40, "skills-docs")["workflow_history"], aggregate)
-            self.assertNotIn("workflow_history", review.collect_context("a" * 40, "product"))
-            history.assert_called_once_with(review.NODE, "/socket", "/checkout", "example/project", review.git)
+    def test_each_check_sends_only_the_review_instructions(self):
+        sha = "a" * 40
+        worktree = Path("/worktree")
+        allocation = Path("/receipt")
+        decision = {"observation": "Checked", "proposals": []}
+        task = (review.ROOT / "prompt.txt").read_text()
 
-    def test_history_restricts_chats_to_the_named_repository_and_worktrees(self):
-        chat = {"id": "ok", "cwd": "/project/worktree", "updatedAt": 100,
-                "gitInfo": {"originUrl": "git@github.com:example/project.git"}}
-        threads = [
-            chat, {**chat, "cwd": "/project/worktree-other"},
-            {**chat, "gitInfo": {"originUrl": "https://github.com/example/project-other"}},
-            {**chat, "gitInfo": {}}, {**chat, "updatedAt": 49},
-            {**chat, "ephemeral": True}, {**chat, "name": "Software Factory · review"}, {**chat, "forkedFromId": "ok"},
-        ]
-        self.assertEqual(recent_project_chats(threads, ["/project/worktree"], "example/project", 50), [chat])
-        with patch("workflow_history.read_history") as app_server:
-            self.assertEqual(collect_workflow_history("codex", "/socket", None, "example/project", None),
-                             {"status": "disabled"})
-            self.assertEqual(
-                collect_workflow_history("codex", "/socket", "/project/worktree", "example/project",
-                                         lambda *args: "https://github.com/example/project-other"),
-                {"status": "unavailable"},
-            )
-            app_server.assert_not_called()
+        def bind(thread_id):
+            pass
 
-    def test_history_extracts_only_fixed_workflow_areas_from_completed_user_turns(self):
-        user = {"type": "userMessage", "content": [{"type": "text", "text": "CI 重复失败，PR 等待合并"}]}
-        assistant = {"type": "agentMessage", "content": [{"type": "text", "text": "worktree 手工准备"}]}
-        draft = {"type": "userMessage", "content": [{"type": "text", "text": "测试验收失败"}]}
-        completed = {"status": "completed", "items": [user, user, assistant]}
-        interrupted = {"status": "interrupted", "items": [draft]}
-        areas, friction = workflow_areas([completed, interrupted])
-        self.assertEqual(areas, {"ci_wait_and_retry", "issue_and_pr_handoff"})
-        self.assertEqual(friction, areas)
-        self.assertEqual(
-            workflow_areas([{"status": "completed", "items": [
-                {"type": "userMessage", "content": [{"type": "text", "text": "查看测试与验收"}]},
-            ]}]), ({"verification_and_evidence"}, set()),
-        )
+        with (patch.object(review, "review_worktree", return_value=(worktree, allocation, {})) as prepare,
+              patch.object(review, "run_codex", return_value=decision) as codex):
+            for check in ("product", "skills-docs", "tests"):
+                with self.subTest(check=check):
+                    review.ask_codex(sha, check, "Review", bind, False)
+                    prepare.assert_called_with(sha, check, dry_run=False)
+                    codex.assert_called_with(worktree, allocation, f"Run the `{check}` check.\n\n{task}", "Review", bind)
 
     def test_each_review_in_the_same_shanghai_day_is_queued_once(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -214,23 +185,22 @@ class ReviewAutomationTest(unittest.TestCase):
             root = Path(directory)
             sha = "a" * 40
             review.save(root / "last-run.json", {"sources": {"base": sha}, "result": {"status": "published"}})
-            context = {"sources": {"base": sha}}
             decision = {"observation": "Checked", "proposals": []}
 
-            def answer(context, check, title, bind, dry_run):
+            def answer(sha, check, title, bind, dry_run):
                 bind(f"thread-{check}")
                 return decision, {}, []
 
             with (patch.multiple(review, REPO="example/project", STATE_DIRECTORY=root, STATE=root / "state.json"),
                   patch.object(review, "branch_sha", return_value=sha),
-                  patch.object(review, "collect_context", return_value=context),
+                  patch.object(review, "verify_publisher"),
                   patch.object(review, "ask_codex", side_effect=answer) as codex):
                 self.assertEqual(review.run_review(check="skills-docs"),
                                  {"status": "no-proposal", "proposals": [], "thread_id": "thread-skills-docs"})
                 self.assertEqual(review.run_review(check="tests"),
                                  {"status": "no-proposal", "proposals": [], "thread_id": "thread-tests"})
                 self.assertEqual([call.args[:2] for call in codex.call_args_list],
-                                 [(context, "skills-docs"), (context, "tests")])
+                                 [(sha, "skills-docs"), (sha, "tests")])
             for check in ("skills-docs", "tests"):
                 receipt = json.loads((root / f"last-run-{check}.json").read_text())
                 self.assertEqual(receipt["check"], check)
@@ -247,37 +217,6 @@ class ReviewAutomationTest(unittest.TestCase):
             result = review.publish(proposal, sha, [], {"published": {}}, "2026-12-05", "product")
         self.assertEqual(result, {"status": "source-advanced"})
         gh.assert_not_called()
-
-    def test_closed_proposals_are_available_as_feedback(self):
-        closed = {"number": 199, "title": "较早的提案", "stateReason": "COMPLETED",
-                  "body": f"<!-- {review.MARKER}:previous -->\n\n较早的提案内容"}
-        repo = {"full_name": "example/project", "has_issues": True, "default_branch": "main"}
-        with (patch.object(review, "REPO", "example/project"),
-              patch.dict(review.os.environ, {"SOFTWARE_FACTORY_GITHUB_LOGIN": ""}),
-              patch.object(review, "api", side_effect=[repo, {"workflow_runs": []}]),
-              patch.object(review, "list_issues", side_effect=[[], [closed]])):
-            context = review.collect_context("a" * 40, "tests")
-        self.assertEqual(context["closed_issues"], [
-            {"number": 199, "title": "较早的提案", "state_reason": "COMPLETED",
-             "prior_proposal": closed["body"]},
-        ])
-
-    def test_actions_evidence_is_pinned_and_unavailable_is_distinct_from_empty(self):
-        sha = "a" * 40
-        result = {"workflow_runs": [
-            {"id": 11, "head_sha": sha, "status": "completed", "conclusion": "skipped", "head_branch": "alpha"},
-            {"id": 10, "head_sha": "b" * 40, "status": "completed", "conclusion": "success"},
-        ]}
-        with (patch.object(review, "REPO", "example/project"),
-              patch.object(review, "BRANCH", "release/alpha"),
-              patch.object(review, "api", side_effect=[result, {"workflow_runs": []}, RuntimeError()]) as api):
-            context = review.test_run_context(sha)
-            api.assert_called_once_with(
-                f"repos/example/project/actions/runs?branch=release%2Falpha&head_sha={sha}&per_page=30")
-            self.assertEqual([run["id"] for run in context["runs"]], [11])
-            self.assertEqual(context["runs"][0]["conclusion"], "skipped")
-            self.assertEqual(review.test_run_context(sha), {"status": "available", "runs": []})
-            self.assertEqual(review.test_run_context(sha), {"status": "unavailable", "runs": []})
 
     def test_publisher_supplies_and_verifies_the_review_label(self):
         url = "https://github.com/example/project/issues/12"
@@ -322,7 +261,7 @@ class ReviewAutomationTest(unittest.TestCase):
         ]
         base = "https://github.com/example/project"
 
-        def answer(context, check, title, bind, dry_run):
+        def answer(sha, check, title, bind, dry_run):
             bind("thread-tests")
             return {"observation": "Checked", "proposals": proposals}, {}, [[], []]
 
@@ -345,7 +284,7 @@ class ReviewAutomationTest(unittest.TestCase):
                 with (patch.multiple(review, REPO="example/project", STATE_DIRECTORY=root,
                                      STATE=root / "state.json", LINK=review.re.compile(base + r"/issues/([0-9]+)")),
                       patch.object(review, "branch_sha", return_value=sha) as tip,
-                      patch.object(review, "collect_context", return_value={"sources": {"base": sha}}),
+                      patch.object(review, "verify_publisher"),
                       patch.object(review, "ask_codex", side_effect=answer),
                       patch.object(review, "list_issues", side_effect=lambda state="open": issues if state == "open" else []),
                       patch.object(review, "api"),

@@ -73,11 +73,10 @@ model_reasoning_effort = "ultra"
 service_tier = "default"
 ```
 
-For the 02:40 review, the host samples up to 12 recent project chats through
-the same Codex App Server and excludes previous automated review chats.
-It checks exact working directories and GitHub origins, and passes only
-aggregate counts of recurring workflow topics to the reviewer. The reviewer
-verifies any finding in the repository before proposing an Issue.
+The review turn receives the requested check and its instructions. The agent
+gathers source, Issue, and Actions evidence with its tools. The publisher
+checks Issue identity, source references, and the current branch tip before
+publication.
 Create the `software-factory-review` and `enhancement` labels in the target
 repository before enabling publication. The publisher adds both to review
 Issues. Fix authorization is granted separately through the executor label.

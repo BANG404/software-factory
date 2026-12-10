@@ -97,7 +97,11 @@ async def open_review_thread(client, checkout, thread_id):
                 "threadId": thread_id, "cwd": str(checkout), "excludeTurns": True,
             }), timeout=15)
         except AppServerError as error:
-            if str(error) != f"thread/resume: invalid paginated history lineage for {thread_id}: missing source rollout":
+            missing_history = (
+                f"thread/resume: invalid paginated history lineage for {thread_id}: missing source rollout",
+                f"thread/resume: no rollout found for thread id {thread_id}",
+            )
+            if str(error) not in missing_history:
                 raise
             stored = await asyncio.wait_for(client.request("thread/read", {
                 "threadId": thread_id, "includeTurns": False,

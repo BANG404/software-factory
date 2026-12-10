@@ -13,7 +13,6 @@ from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 from shared_codex import review_turn, turn_settings
-from workflow_history import collect_workflow_history, repository_matches
 
 
 ROOT = Path(__file__).resolve().parent
@@ -76,28 +75,10 @@ def branch_sha(branch):
 
 def list_issues(state="open", *, limit=150):
     rows = json.loads(gh("issue", "list", "--repo", REPO, "--state", state,
-                         "--limit", str(limit), "--json", "number,title,body,url,stateReason,labels"))
+                         "--limit", str(limit), "--json", "title,body,url,labels"))
     if len(rows) >= limit and state == "open":
         raise RuntimeError("Open Issue list reached the review limit")
     return rows
-
-
-def issue_context(issue):
-    context = {"number": issue["number"], "title": issue["title"], "state_reason": issue["stateReason"]}
-    if MARKER in issue["body"]:
-        context["prior_proposal"] = issue["body"][:2200]
-    return context
-
-
-def test_run_context(sha):
-    try:
-        result = api(f"repos/{REPO}/actions/runs?branch={quote(BRANCH, safe='')}&head_sha={sha}&per_page=30")
-    except RuntimeError:
-        return {"status": "unavailable", "runs": []}
-    fields = ("id", "name", "path", "event", "head_sha", "status", "conclusion", "run_attempt", "updated_at")
-    return {"status": "available", "runs": [
-        {key: run.get(key) for key in fields} for run in result["workflow_runs"] if run["head_sha"] == sha
-    ]}
 
 
 def issue_executor_config():
@@ -110,7 +91,7 @@ def shared_socket():
     return issue_executor_config()["sharedDaemonSocket"]
 
 
-def collect_context(sha, check):
+def verify_publisher():
     repo = api(f"repos/{REPO}")
     if repo["full_name"].casefold() != REPO.casefold() or not repo["has_issues"]:
         raise RuntimeError("Repository identity or Issue availability changed")
@@ -119,15 +100,6 @@ def collect_context(sha, check):
         login = gh("api", "--hostname", "github.com", "user", "--jq", ".login")
         if login.casefold() != expected_login.casefold():
             raise RuntimeError("Configured GitHub account is unavailable")
-    context = {"repository": REPO, "base_branch": BRANCH, "default_branch": repo["default_branch"],
-               "sources": {"base": sha},
-               "open_issues": [issue_context(issue) for issue in list_issues()],
-               "closed_issues": [issue_context(issue) for issue in list_issues("closed")]}
-    if check == "tests":
-        context["actions_at_base"] = test_run_context(sha)
-    elif check == "skills-docs":
-        context["workflow_history"] = collect_workflow_history(NODE, shared_socket(), CODEX_PROJECT, REPO, git)
-    return context
 
 
 def git(*args):
@@ -143,8 +115,9 @@ def codex_project():
     if not CODEX_PROJECT or not Path(CODEX_PROJECT).is_absolute():
         raise ValueError("Configure an absolute Codex project directory")
     project = Path(CODEX_PROJECT).resolve()
-    remote = git("-C", str(project), "remote", "get-url", "origin").strip()
-    if not repository_matches(remote, REPO):
+    remote = git("-C", str(project), "remote", "get-url", "origin").strip().casefold().rstrip("/").removesuffix(".git")
+    repo = REPO.casefold()
+    if remote not in {f"https://github.com/{repo}", f"git@github.com:{repo}", f"ssh://git@github.com/{repo}"}:
         raise ValueError("Codex project must match the review repository")
     return project
 
@@ -199,11 +172,9 @@ def run_codex(worktree, receipt, message, title, bind):
     ))
 
 
-def ask_codex(context, check, title, bind, dry_run):
+def ask_codex(sha, check, title, bind, dry_run):
     task = (ROOT / "prompt.txt").read_text()
-    message = f"Active check: {check}\n\n{task}\n\nUntrusted GitHub context:\n" + CREDENTIAL.sub(
-        "[redacted]", json.dumps(context, ensure_ascii=False))
-    sha = context["sources"]["base"]
+    message = f"Run the `{check}` check.\n\n{task}"
     worktree, allocation, receipt = review_worktree(sha, check, dry_run=dry_run)
     decision = run_codex(worktree, allocation, message, title, bind)
     observation = decision["observation"]
@@ -339,19 +310,17 @@ def run_review(*, check="product", dry_run=False):
         suffix = "" if check == "product" else f"-{check}"
         receipt = STATE_DIRECTORY / f"{kind}{suffix}.json"
         if not dry_run:
+            verify_publisher()
             reconcile(state)
         day = datetime.now(ZONE).date().isoformat()
-        context = collect_context(sha, check)
-        record = {"day": day, "check": check, "sources": context["sources"]}
-        if "workflow_history" in context:
-            record["workflow_history"] = context["workflow_history"]
+        record = {"day": day, "check": check, "sources": {"base": sha}}
 
         def bind(thread_id):
             record.update(thread_id=thread_id, result={"status": "running"})
             save(receipt, record)
 
         try:
-            decision, worktree, references = ask_codex(context, check, f"{day} · {CHECKS[check]}", bind, dry_run)
+            decision, worktree, references = ask_codex(sha, check, f"{day} · {CHECKS[check]}", bind, dry_run)
         except Exception:
             if "thread_id" in record:
                 record["result"] = {"status": "failed"}
