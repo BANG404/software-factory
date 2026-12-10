@@ -1,16 +1,79 @@
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from subprocess import CompletedProcess
 from zoneinfo import ZoneInfo
 
 import review
 from review_queue import enqueue, run_pending
-from shared_codex import turn_settings
+from shared_codex import AppServerError, review_turn, turn_settings
 from workflow_history import collect_workflow_history, recent_project_chats, workflow_areas
+
+
+class ReviewSessionTest(unittest.IsolatedAsyncioTestCase):
+    async def test_first_review_turn_uses_the_thread_creation_connection(self):
+        for previous in (None, "empty", "stored", "missing-with-history"):
+            with self.subTest(previous=previous):
+                checkout = Path("/review")
+                thread_id = previous if previous == "stored" else "new"
+                bound = []
+                outcome = {"observation": "Checked", "proposals": []}
+
+                async def request(method, params, on_event=None):
+                    thread = {"id": previous, "ephemeral": False, "cwd": str(checkout)}
+                    if method == "thread/resume":
+                        if previous == "stored":
+                            return {"thread": thread}
+                        raise AppServerError(
+                            f"thread/resume: invalid paginated history lineage for {previous}: missing source rollout"
+                        )
+                    if method == "thread/read":
+                        return {"thread": {**thread, "status": {"type": "notLoaded"},
+                                           "preview": "" if previous == "empty" else "Started"}}
+                    if method == "thread/start":
+                        self.assertEqual(params["historyMode"], "paginated")
+                        return {"thread": {**thread, "id": "new"}}
+                    self.assertEqual(params["threadId"], thread_id)
+                    self.assertEqual(bound, [thread_id])
+                    if method == "thread/name/set":
+                        return {}
+                    self.assertEqual(method, "turn/start")
+                    self.assertEqual(params["input"], [{"type": "text", "text": "Run review"}])
+                    return {"turn": {"id": "turn"}}
+
+                client = AsyncMock()
+                client.request.side_effect = request
+                client.receive.side_effect = [
+                    {"method": "item/completed", "params": {"threadId": thread_id, "turnId": "turn",
+                        "item": {"type": "agentMessage", "text": json.dumps(outcome)}}},
+                    {"method": "turn/completed", "params": {"threadId": thread_id,
+                        "turn": {"id": "turn", "status": "completed"}}},
+                ]
+
+                @asynccontextmanager
+                async def connect(*_):
+                    yield client
+
+                with patch("shared_codex.connect", side_effect=connect) as connection:
+                    run = review_turn("node", "/socket", checkout, previous, "Review", "Run review", {}, {}, bound.append)
+                    if previous == "missing-with-history":
+                        with self.assertRaisesRegex(AppServerError, "missing source rollout"):
+                            await run
+                        self.assertEqual(bound, [])
+                    else:
+                        self.assertEqual(await run, outcome)
+                    connection.assert_called_once()
+                methods = [call.args[0] for call in client.request.call_args_list]
+                self.assertEqual(methods, {
+                    None: ["thread/start", "thread/name/set", "turn/start"],
+                    "empty": ["thread/resume", "thread/read", "thread/start", "thread/name/set", "turn/start"],
+                    "stored": ["thread/resume", "thread/name/set", "turn/start"],
+                    "missing-with-history": ["thread/resume", "thread/read"],
+                }[previous])
 
 
 class ReviewAutomationTest(unittest.TestCase):
@@ -22,16 +85,24 @@ class ReviewAutomationTest(unittest.TestCase):
             sha = "a" * 40
             config = {"nativeWorktree": {"codexBin": "/codex", "codexHome": "/home/test/.codex"},
                       "sharedDaemonSocket": "/socket"}
-            binding = {"threadId": "native-chat", "worktree": str(worktree)}
+            binding = {"status": "starting", "worktree": str(worktree)}
+
+            def allocate_checkout(args, **kwargs):
+                path = Path(json.loads(args[3])["receipt"])
+                review.save(path, binding)
+                return CompletedProcess(args, 0)
+
             with (patch.object(review, "STATE_DIRECTORY", Path(directory)),
                   patch.object(review, "codex_project", return_value=Path("/project")),
                   patch.object(review, "issue_executor_config", return_value=config),
                   patch.object(review, "git", side_effect=["", sha, "", "", "b" * 40]),
-                  patch.object(review.subprocess, "run", return_value=CompletedProcess([], 0, stdout=json.dumps(binding))) as allocate):
-                actual, thread, receipt = review.review_worktree(sha, "product")
-                self.assertEqual((actual, thread, receipt["sha"]), (worktree, "native-chat", sha))
+                  patch.object(review.subprocess, "run", side_effect=allocate_checkout) as allocate):
+                actual, allocation, receipt = review.review_worktree(sha, "product")
+                self.assertEqual((actual, json.loads(allocation.read_text()), receipt["sha"]),
+                                 (worktree, binding, sha))
                 invocation = allocate.call_args.args[0]
                 self.assertTrue(invocation[1].endswith("/issue-relay-native-worktree.js"))
+                self.assertEqual(invocation[2], "allocate-on-host")
                 self.assertEqual(json.loads(invocation[3])["baseSha"], sha)
                 with self.assertRaisesRegex(RuntimeError, "does not match"):
                     review.review_worktree(sha, "product")

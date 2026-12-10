@@ -59,6 +59,7 @@ async def connect(node, socket):
         client = AppServer(process)
         await asyncio.wait_for(client.request("initialize", {
             "clientInfo": {"name": "software_factory_review", "version": "1"},
+            "capabilities": {"experimentalApi": True},
         }), timeout=15)
         await client.send({"method": "initialized"})
         yield client
@@ -83,14 +84,45 @@ def turn_settings(home, profile):
     return settings
 
 
-async def review_turn(node, socket, checkout, thread_id, title, prompt, schema, settings):
+def verify_thread(thread, checkout, thread_id=None):
+    if (thread["ephemeral"] or thread["cwd"] != str(checkout)
+            or (thread_id is not None and thread["id"] != thread_id)):
+        raise AppServerError("Shared Codex returned a different native review session")
+
+
+async def open_review_thread(client, checkout, thread_id):
+    if thread_id:
+        try:
+            response = await asyncio.wait_for(client.request("thread/resume", {
+                "threadId": thread_id, "cwd": str(checkout), "excludeTurns": True,
+            }), timeout=15)
+        except AppServerError as error:
+            if str(error) != f"thread/resume: invalid paginated history lineage for {thread_id}: missing source rollout":
+                raise
+            stored = await asyncio.wait_for(client.request("thread/read", {
+                "threadId": thread_id, "includeTurns": False,
+            }), timeout=15)
+            thread = stored["thread"]
+            verify_thread(thread, checkout, thread_id)
+            if thread.get("preview") != "" or thread["status"]["type"] != "notLoaded":
+                raise error
+        else:
+            verify_thread(response["thread"], checkout, thread_id)
+            return thread_id
+
+    # The first turn materializes the history, so keep the creating connection open.
+    response = await asyncio.wait_for(client.request("thread/start", {
+        "cwd": str(checkout), "ephemeral": False, "historyMode": "paginated",
+    }), timeout=15)
+    thread = response["thread"]
+    verify_thread(thread, checkout)
+    return thread["id"]
+
+
+async def review_turn(node, socket, checkout, thread_id, title, prompt, schema, settings, bind):
     async with connect(node, socket) as client:
-        start = await asyncio.wait_for(client.request("thread/resume", {
-            "threadId": thread_id, "cwd": str(checkout), "excludeTurns": True,
-        }), timeout=15)
-        thread = start["thread"]
-        if thread.get("ephemeral") or thread["id"] != thread_id or thread["cwd"] != str(checkout):
-            raise AppServerError("Shared Codex returned a different native review session")
+        thread_id = await open_review_thread(client, checkout, thread_id)
+        bind(thread_id)
         await asyncio.wait_for(client.request("thread/name/set", {
             "threadId": thread_id, "name": REVIEW_TITLE_PREFIX + title,
         }), timeout=15)

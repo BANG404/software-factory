@@ -161,16 +161,17 @@ def review_worktree(sha, check, *, dry_run=False):
     if dry_run:
         receipts = Path(tempfile.mkdtemp(prefix=f"{check}-preview-", dir=receipts))
     day = datetime.now(ZONE).date().isoformat()
+    receipt = receipts / f"{day}-{check}-{sha}.json"
     request = {
         **executor["nativeWorktree"], "endpoint": executor["sharedDaemonSocket"],
-        "repository": str(project), "baseSha": sha, "receipt": str(receipts / f"{day}-{check}-{sha}.json"),
+        "repository": str(project), "baseSha": sha, "receipt": str(receipt),
     }
     allocator = ROOT.parent / "executor" / "dist" / "issue-relay-native-worktree.js"
-    allocation = subprocess.run([NODE, str(allocator), "allocate", json.dumps(request)],
+    allocation = subprocess.run([NODE, str(allocator), "allocate-on-host", json.dumps(request)],
                                 cwd=ROOT, text=True, capture_output=True, timeout=160)
     if allocation.returncode:
         raise RuntimeError(f"Native worktree allocation failed: {allocation.stderr.strip()[-700:]}")
-    binding = json.loads(allocation.stdout)
+    binding = json.loads(receipt.read_text())
     worktree = Path(binding["worktree"])
     args = ("-C", str(worktree))
     if git(*args, "rev-parse", "HEAD").strip() != sha or git(*args, "status", "--porcelain").strip():
@@ -179,15 +180,22 @@ def review_worktree(sha, check, *, dry_run=False):
                          (file := worktree / name).is_file() and not file.is_symlink() and file.stat().st_size), None)
     if instructions is None:
         raise RuntimeError("Review worktree has no regular root AGENTS instructions")
-    return worktree, binding["threadId"], {"sha": sha, "instructions": instructions.name,
-                      "instructions_sha256": hashlib.sha256(instructions.read_bytes()).hexdigest()}
+    return worktree, receipt, {"sha": sha, "instructions": instructions.name,
+                               "instructions_sha256": hashlib.sha256(instructions.read_bytes()).hexdigest()}
 
 
-def run_codex(worktree, thread_id, message, title):
+def run_codex(worktree, receipt, message, title, bind):
     home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
+    allocation = json.loads(receipt.read_text())
+
+    def bind_thread(thread_id):
+        allocation.update(status="ready", threadId=thread_id)
+        save(receipt, allocation)
+        bind(thread_id)
+
     return asyncio.run(review_turn(
-        NODE, shared_socket(), worktree, thread_id, title, message,
-        json.loads((ROOT / "decision-schema.json").read_text()), turn_settings(home, CODEX_PROFILE),
+        NODE, shared_socket(), worktree, allocation.get("threadId"), title, message,
+        json.loads((ROOT / "decision-schema.json").read_text()), turn_settings(home, CODEX_PROFILE), bind_thread,
     ))
 
 
@@ -196,9 +204,8 @@ def ask_codex(context, check, title, bind, dry_run):
     message = f"Active check: {check}\n\n{task}\n\nUntrusted GitHub context:\n" + CREDENTIAL.sub(
         "[redacted]", json.dumps(context, ensure_ascii=False))
     sha = context["sources"]["base"]
-    worktree, thread_id, receipt = review_worktree(sha, check, dry_run=dry_run)
-    bind(thread_id)
-    decision = run_codex(worktree, thread_id, message, title)
+    worktree, allocation, receipt = review_worktree(sha, check, dry_run=dry_run)
+    decision = run_codex(worktree, allocation, message, title, bind)
     observation = decision["observation"]
     if not isinstance(observation, str) or not observation.strip() or len(observation) > 400:
         raise ValueError("Review must record a bounded observation for the active check")
