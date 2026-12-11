@@ -11,6 +11,12 @@
   "intervalSeconds": 60,
   "jobTimeoutSeconds": 7200,
   "maxConcurrentJobs": 3,
+  "resourceAdmission": {
+    "reserveMemoryMiB": 8192,
+    "memoryPerJobMiB": 8192,
+    "cpuPerJob": 4,
+    "maxLoadPerCpu": 1
+  },
   "giteeBin": "gitee",
   "sharedDaemonSocket": "/path/to/app-server-control.sock",
   "commentWakeRules": [{ "command": "/issue-relay" }],

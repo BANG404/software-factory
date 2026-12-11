@@ -12,6 +12,7 @@ import { Scheduler, watchConfig } from './agent-automation.ts';
 import { fixtureDaemon, testVerification } from './issue-relay-test-fixtures.ts';
 import type { Api, Config, Issue, Runner } from './issue-relay-core.ts';
 import { defineIssueCompletionPolicy } from './agent-automation-rules.ts';
+import { assessResourceAdmission } from './issue-relay-resource-admission.ts';
 
 function setup(t: any, maxConcurrentJobs = 2) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'issue-relay-parallel-'));
@@ -168,6 +169,54 @@ test('background-only workers free capacity and an awakened Codex thread is coun
   assert.equal(store.state.executionUsage?.codexActiveJobs, 1);
   assert.equal(store.state.executionUsage?.activeJobs, 1);
   assert.equal(store.state.executionUsage?.ownedJobs, 0);
+});
+
+const resourcePolicy = { reserveMemoryMiB: 8192, memoryPerJobMiB: 8192, cpuPerJob: 4, maxLoadPerCpu: 1 };
+
+test('resource admission checks the next job against host memory, CPU allocation and load', t => {
+  const { config } = setup(t);
+  assert.throws(() => validateConfig({ ...config, resourceAdmission: { ...resourcePolicy, memoryPerJobMiB: 0 } }),
+    /resourceAdmission/);
+  const host = { availableMemoryMiB: 16384, cpus: 8, load1: 3 };
+  assert.equal(assessResourceAdmission(resourcePolicy, 0, undefined).blockedBy, 'metrics-unavailable');
+  assert.equal(assessResourceAdmission(resourcePolicy, 0, host).blockedBy, null);
+  assert.equal(assessResourceAdmission(resourcePolicy, 1, host).blockedBy, 'memory');
+  assert.equal(assessResourceAdmission(resourcePolicy, 0, { ...host, cpus: 2 }).blockedBy, 'cpu-slots');
+  assert.equal(assessResourceAdmission(resourcePolicy, 0, { ...host, load1: 8 }).blockedBy, 'cpu-load');
+});
+
+test('low memory leaves attempts queued and waiting workers retain their resource reservation', { timeout: 5000 }, async t => {
+  const { config, issues, store } = setup(t);
+  config.resourceAdmission = resourcePolicy;
+  store.enqueue(issues.slice(0, 2), config);
+  const host = { availableMemoryMiB: 16000, cpus: 8, load1: 2 };
+  const jobs = issues.slice(0, 2).map(() => ({ started: Promise.withResolvers<void>(), finish: Promise.withResolvers<void>() }));
+  const scheduler = new Scheduler(config, store, async () => assert.fail('Unexpected provider request'), async job => {
+    store.update(job, { threadId: `thread-${job.id}` });
+    jobs[job.id - 1].started.resolve();
+    await jobs[job.id - 1].finish.promise;
+    store.update(job, { status: 'done', waitingForTerminalHook: undefined });
+  }, { readHostResources: () => host });
+  scheduler.observeCodex({ ready: true, active: new Set() });
+  await scheduler.drain();
+  assert.equal(store.state.jobs['1'].attempts, 0);
+  assert.equal(store.state.resourceAdmission?.blockedBy, 'memory');
+
+  host.availableMemoryMiB = 20000;
+  scheduler.capacityChanged();
+  await jobs[0].started.promise;
+  store.update(store.state.jobs['1'], { waitingForTerminalHook: true });
+  scheduler.capacityChanged();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(store.state.executionUsage?.activeJobs, 0);
+  assert.equal(store.state.resourceAdmission?.reservedJobs, 1);
+  assert.equal(store.state.jobs['2'].attempts, 0);
+
+  jobs[0].finish.resolve();
+  await jobs[1].started.promise;
+  jobs[1].finish.resolve();
+  await scheduler.drain();
+  assert.equal(store.state.jobs['2'].attempts, 1);
 });
 
 test('K3s rule rollout pins an active and retried round while new rounds take the new policy', async t => {

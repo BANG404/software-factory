@@ -7,6 +7,7 @@ import { validKubernetesExecution } from './issue-relay-kubernetes-executor.ts';
 import type { KubernetesAttempt, KubernetesExecution } from './issue-relay-kubernetes-executor.ts';
 import { validNativeWorktree } from './issue-relay-native-worktree.ts';
 import type { NativeWorktree } from './issue-relay-native-worktree.ts';
+import type { ResourceAdmission, ResourceAdmissionStatus } from './issue-relay-resource-admission.ts';
 export { isResumeComment, mentionsAccount } from './agent-automation-rules.ts';
 
 export type CodexSettings = { model: string; effort: string; serviceTier: string | null };
@@ -23,6 +24,7 @@ export type Config = {
   githubAutoMerge?: boolean;
   kubernetesExecution?: KubernetesExecution;
   maxConcurrentJobs?: number;
+  resourceAdmission?: ResourceAdmission;
   evidenceRepository?: string;
   onVerifiedDelivery?: IssueCompletionPolicy['onVerifiedDelivery'];
   frontendPaths?: string[];
@@ -112,6 +114,7 @@ export type GitHubPrCi = {
 export type State = {
   version: 1; upstream: string; provider?: Provider; jobs: Record<string, Job>;
   executionUsage?: { activeJobs: number; ownedJobs: number; waitingForTerminalHook: number; codexActiveJobs: number; codexTrackingReady: boolean };
+  resourceAdmission?: ResourceAdmissionStatus;
   lastPollAt?: string; lastPollCount?: number; lastPollError?: string;
   lastPollSource?: 'host' | 'kubernetes';
   kubernetesIssueCompletionPolicy?: IssueCompletionPolicy;
@@ -268,6 +271,15 @@ export function validateConfig(config: Config): Config {
   }
   if (!Number.isInteger(config.maxConcurrentJobs) || config.maxConcurrentJobs < 1 || config.maxConcurrentJobs > 8) {
     throw new Error('maxConcurrentJobs must be an integer from 1 to 8');
+  }
+  if (config.resourceAdmission !== undefined) {
+    const policy = config.resourceAdmission;
+    if (!policy || !Number.isSafeInteger(policy.reserveMemoryMiB) || policy.reserveMemoryMiB < 1
+      || !Number.isSafeInteger(policy.memoryPerJobMiB) || policy.memoryPerJobMiB < 1
+      || !Number.isSafeInteger(policy.cpuPerJob) || policy.cpuPerJob < 1
+      || !Number.isFinite(policy.maxLoadPerCpu) || policy.maxLoadPerCpu <= 0) {
+      throw new Error('resourceAdmission requires positive integer reserveMemoryMiB, memoryPerJobMiB and cpuPerJob, and positive maxLoadPerCpu');
+    }
   }
   config.trustedReplyUsers ??= [];
   for (const key of ['trustedReplyUsers'] as const) {

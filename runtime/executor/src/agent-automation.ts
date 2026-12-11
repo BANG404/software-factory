@@ -21,6 +21,7 @@ import { kubernetesJobs } from './issue-relay-kubernetes-api.ts';
 import { assignKubernetesAttempt, executeKubernetesAttempt } from './issue-relay-kubernetes-executor.ts';
 import { watchCodexActivity } from './issue-relay-codex-activity.ts';
 import type { CodexActivity } from './issue-relay-codex-activity.ts';
+import { assessResourceAdmission, readHostResources } from './issue-relay-resource-admission.ts';
 
 const script = fileURLToPath(import.meta.url);
 const configFile = path.resolve(process.env.ISSUE_RELAY_CONFIG
@@ -57,6 +58,7 @@ export class Scheduler {
   private capacityRequested = false;
   private issueCompletionPolicy?: IssueCompletionPolicy;
   hooks: { poll?: (observed?: AcceptedObservation) => Promise<void>; afterWork?: (job: Job) => Promise<void>;
+    readHostResources?: typeof readHostResources;
     externalWorkers?: boolean;
     requireKubernetesIssuePolicy?: boolean;
     onFailure?: (job: Job, error: unknown, signal: AbortSignal) => Promise<void>;
@@ -100,7 +102,7 @@ export class Scheduler {
     return this.polling;
   }
   private acknowledgeDispatch() {
-    const usage = this.executionUsage();
+    const { reservedJobs: _reservedJobs, ...usage } = this.executionUsage();
     if (this.codexActivity && JSON.stringify(usage) !== JSON.stringify(this.store.state.executionUsage)) {
       this.store.state.executionUsage = usage;
       this.store.save();
@@ -118,16 +120,28 @@ export class Scheduler {
   }
   private executionUsage() {
     const codexTrackingReady = this.codexActivity?.ready ?? true;
-    let activeJobs = 0, ownedJobs = 0, waitingForTerminalHook = 0, codexActiveJobs = 0;
+    let activeJobs = 0, ownedJobs = 0, waitingForTerminalHook = 0, codexActiveJobs = 0, reservedJobs = 0;
     for (const job of Object.values(this.store.state.jobs)) {
       const owned = this.isOwned(job), codexActive = this.isCodexActive(job);
       if (owned) ownedJobs++;
       if (codexActive) codexActiveJobs++;
+      if (owned || codexActive) reservedJobs++;
       const waiting = owned && job.waitingForTerminalHook === true && !codexActive;
       if (waiting) waitingForTerminalHook++;
       if (codexActive || owned && (!waiting || !codexTrackingReady)) activeJobs++;
     }
-    return { activeJobs, ownedJobs, waitingForTerminalHook, codexActiveJobs, codexTrackingReady };
+    return { activeJobs, ownedJobs, waitingForTerminalHook, codexActiveJobs, codexTrackingReady, reservedJobs };
+  }
+  private hasResourceCapacity(reservedJobs: number) {
+    const policy = this.config.resourceAdmission;
+    const status = policy
+      ? assessResourceAdmission(policy, reservedJobs, (this.hooks.readHostResources ?? readHostResources)())
+      : undefined;
+    if (!isDeepStrictEqual(status, this.store.state.resourceAdmission)) {
+      this.store.state.resourceAdmission = status;
+      this.store.save();
+    }
+    return !status?.blockedBy;
   }
   observeCodex(snapshot: CodexActivity) {
     this.codexActivity = snapshot;
@@ -178,8 +192,9 @@ export class Scheduler {
     }
   }
   private fillSlots() {
-    while (!this.stopping && (this.codexActivity?.ready ?? true)
-      && this.executionUsage().activeJobs < (this.config.maxConcurrentJobs ?? 3)) {
+    while (!this.stopping && (this.codexActivity?.ready ?? true)) {
+      const usage = this.executionUsage();
+      if (!this.hasResourceCapacity(usage.reservedJobs) || usage.activeJobs >= (this.config.maxConcurrentJobs ?? 3)) break;
       if (dispatchRequest(this.config)?.paused) break;
       const queued = Object.values(this.store.state.jobs).filter(item => item.status === 'queued' && !this.ownsOrRuns(item)
         && (!this.hooks.requireKubernetesIssuePolicy || this.issueCompletionPolicy || item.issueCompletionPolicy || item.issueCompletionPending));
@@ -309,6 +324,7 @@ const configReload = {
   giteeBin: 'restart', ghBin: 'restart', githubLogin: 'restart', sharedDaemonSocket: 'restart', nativeWorktree: 'restart',
   kubernetesExecution: 'restart',
   label: 'live', intervalSeconds: 'live', jobTimeoutSeconds: 'live', maxConcurrentJobs: 'live',
+  resourceAdmission: 'live',
   githubPrCi: 'live', githubIssueLifecycle: 'live', githubPrAttachments: 'live', githubAutoMerge: 'live',
   evidenceRepository: 'live', onVerifiedDelivery: 'live', frontendPaths: 'live', integrationPaths: 'live',
   codex: 'live', trustedReplyUsers: 'live', commentWatchSince: 'live', commentWakeRules: 'live',
@@ -545,10 +561,11 @@ export async function main() {
   const schedulePolling = () => {
     clearInterval(timer);
     if (!inCluster) timer = setInterval(() => { void tick(); }, config.intervalSeconds * 1000);
+    else if (config.resourceAdmission) timer = setInterval(() => scheduler.capacityChanged(), config.intervalSeconds * 1000);
   };
   schedulePolling();
   const stopWatchingConfig = watchConfig(configFile, config, changed => {
-    if (changed.has('intervalSeconds')) schedulePolling();
+    if (changed.has('intervalSeconds') || changed.has('resourceAdmission')) schedulePolling();
     void dispatchQueued();
   });
   fs.mkdirSync(controlDirectory(config), { recursive: true, mode: 0o700 });

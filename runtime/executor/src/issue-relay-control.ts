@@ -108,7 +108,7 @@ export function consumeRetryRequests(config: Config, store: Store) {
       else {
         const notice = job.pendingNotice ? job.notices?.[job.pendingNotice] : undefined;
         if (notice && !notice.commentId) Object.assign(notice, { attempts: 0, attempted: false, absentScans: 0, lastScanAt: undefined });
-        store.update(job, { status: 'queued', error: undefined, result: job.commit ? job.result : undefined,
+        store.update(job, { status: 'queued', resumePriority: job.threadId ? true : undefined, error: undefined, result: job.commit ? job.result : undefined,
           pendingInput: undefined, pendingNotice: undefined, autoRecoveryCount: 0 });
         result = { status: 'queued', number: job.number };
         queued++;

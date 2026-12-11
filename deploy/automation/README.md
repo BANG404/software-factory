@@ -44,6 +44,21 @@ migration. Start the controller without the external listener setting so it
 can read GitHub directly. Set the worker entrypoint in the configuration to
 the immutable Software Factory release path.
 
+Set `resourceAdmission` on a shared executor host. The controller requires
+Linux `MemAvailable` at least equal to the host reserve plus a memory allowance for each
+reserved job and the next job. It also checks the available logical CPUs and the
+one-minute load. A worker waiting for TerminalHook keeps its resource
+reservation. An already active Codex thread takes one reservation even if no
+worker owns it. The existing concurrency limit still applies.
+
+Use `reserveMemoryMiB` for other host services and `memoryPerJobMiB` and
+`cpuPerJob` for the build and verification load per Issue. Use
+`maxLoadPerCpu` to stop admitting work under high load. These settings reload
+without restarting active workers. A failed metrics read or insufficient
+capacity leaves the attempt queued. The controller rechecks on scheduling
+events and at the configured interval, without an extra GitHub scan. Inspect
+`status.resourceAdmission` for the current capacity decision.
+
 The host review service requires Python 3.11+, Node 24, Git, GitHub CLI and the shared Codex App Server.
 Set `SOFTWARE_FACTORY_REPOSITORY`, `SOFTWARE_FACTORY_BASE_BRANCH`,
 `SOFTWARE_FACTORY_REVIEW_STATE`, and `SOFTWARE_FACTORY_REVIEW_QUEUE`
