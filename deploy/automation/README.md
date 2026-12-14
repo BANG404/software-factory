@@ -99,8 +99,24 @@ service_tier = "default"
 Include `review_issue.py` with the consumer. The shared Codex session must
 be able to run the configured GitHub CLI with the same authenticated user.
 Only the issue journal for this session is added to the writable roots.
-Create the `software-factory-review` and `enhancement` labels in the target
-repository before enabling publication. The preflight command includes both labels. Fix authorization is granted separately through the executor label.
+Create `software-factory-review`, `enhancement` and the four labels below in
+the target repository before enabling publication. Each new Issue receives
+the two shared labels and one Eisenhower quadrant. Fix authorization is
+granted separately through the executor label.
+
+| Important | Urgent | GitHub label | Suggested color |
+| --- | --- | --- | --- |
+| yes | yes | `Q1-重要且紧急` | `B60205` |
+| yes | no | `Q2-重要不紧急` | `0052CC` |
+| no | yes | `Q3-紧急不重要` | `FBCA04` |
+| no | no | `Q4-不重要不紧急` | `CFD3D7` |
+
+Assess consequences with `--important` and the cost of delay with `--urgent`.
+Give a short reason for each in `--impact` and `--timing`. Preflight derives the
+label, records it in the journal and includes both reasons in the Issue body.
+Publication recovery checks that the selected quadrant is present and unique.
+Older journal entries retain their original publication requirements.
+Changing priority does not change the title, topic or duplicate checks.
 
 Each finding requires a single `--category` from the list in the review prompt.
 Choose it by the primary change under review, independently of the scheduled

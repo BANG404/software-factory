@@ -88,21 +88,60 @@ class DirectReviewTest(unittest.TestCase):
         if self.complete:
             subprocess.run(shlex.split(message.split("Completion: ")[1].splitlines()[0]), check=True)
 
-    def prepare(self, topic="first-topic", title="检查第一项", category="测试"):
+    def prepare(self, topic="first-topic", title="检查第一项", category="测试", **overrides):
         args = self.preflight + ["--topic", topic, "--title", title, "--reference", "example.py#L1",
                                  "--finding", "发现", "--change", "建议", "--acceptance", "验收"]
         if category is not None:
             args.extend(["--category", category])
+        assessment = {"important": "yes", "urgent": "no", "impact": "关键回归可能漏检。",
+                      "timing": "目前未阻断发布，可排期处理。", **overrides}
+        for field, value in assessment.items():
+            if value is not None:
+                args.extend(["--" + field, value])
         return subprocess.check_output(args, text=True, stderr=subprocess.PIPE).strip()
 
-    def create(self, topic="first-topic", title="检查第一项", category="测试"):
+    def create(self, topic="first-topic", title="检查第一项", category="测试", **assessment):
         before = self.db.read_text()
-        command = self.prepare(topic, title, category)
+        command = self.prepare(topic, title, category, **assessment)
         self.assertEqual(self.db.read_text(), before)
         self.assertIn("issue create", command)
-        self.assertIn("--label enhancement,software-factory-review", command)
+        args = shlex.split(command)
+        labels = args[args.index("--label") + 1].split(",")
+        self.assertEqual(labels[:2], ["enhancement", "software-factory-review"])
+        self.assertEqual(len(labels), 3)
+        self.assertIn(labels[2], review.QUADRANTS.values())
         # Only the simulated agent executes the emitted command.
         subprocess.run(["/bin/sh", "-c", command], check=True, stdout=subprocess.PIPE)
+
+    def test_quadrants_have_one_filterable_label_and_both_reasons(self):
+        cases = [
+            ("yes", "yes", "Q1-重要且紧急", "用户编辑丢失。", "每次刷新都可能丢失数据。"),
+            ("yes", "no", "Q2-重要不紧急", "交付检查漏测关键依赖。", "有独立复核，可按计划补齐。"),
+            ("no", "yes", "Q3-紧急不重要", "示例中的路径有误。", "今天交接前需要更正。"),
+            ("no", "no", "Q4-不重要不紧急", "提示文案不统一。", "可以随下次文档更新处理。"),
+        ]
+        def publish():
+            for index, (important, urgent, _, impact, timing) in enumerate(cases):
+                self.create(f"scenario-{index}", f"检查项目{index}", important=important, urgent=urgent,
+                            impact=impact, timing=timing)
+        self.action = publish
+        result = review.run_review()
+        self.assertEqual([entry["quadrant"] for entry in result["proposals"]], [case[2] for case in cases])
+        for issue, (_, _, label, impact, timing) in zip(json.loads(self.db.read_text()), cases, strict=True):
+            self.assertEqual([item["name"] for item in issue["labels"]],
+                             ["enhancement", "software-factory-review", label])
+            for text in (label, impact, timing):
+                self.assertIn(text, issue["body"])
+
+    def test_invalid_assessment_never_prepares_a_write(self):
+        def check():
+            for invalid in ({"important": None}, {"urgent": "maybe"}, {"impact": " "},
+                            {"timing": "今天\n另一行"}, {"impact": "影响" * 76}, {"timing": "@someone 今天"}):
+                with self.subTest(invalid=invalid), self.assertRaises(subprocess.CalledProcessError):
+                    self.prepare(**invalid)
+        self.action = check
+        self.assertEqual(review.run_review()["status"], "no-proposal")
+        self.assertEqual(self.db.read_text(), "[]")
 
     def test_multiple_issues_and_no_replay(self):
         def publish():
@@ -132,6 +171,8 @@ class DirectReviewTest(unittest.TestCase):
             self.assertIn(f"Run the `{check}` check", self.prompt)
             self.assertIn("End the turn silently", self.prompt)
             self.assertIn("--category CATEGORY", self.prompt)
+            for field in ("--important", "--urgent", "--impact", "--timing"):
+                self.assertIn(field, self.prompt)
             for category in review.CATEGORIES:
                 self.assertIn(f"- {category}: ", self.prompt)
             self.assertEqual(result, {"status": "no-proposal", "proposals": [], "thread_id": "thread"})
@@ -157,11 +198,12 @@ class DirectReviewTest(unittest.TestCase):
         self.action = check
         result = review.run_review(check="tests", dry_run=True)
         self.assertEqual(result["proposals"][0]["title"], "[本地验证] 检查第一项")
+        self.assertEqual(result["proposals"][0]["quadrant"], "Q2-重要不紧急")
 
     def test_same_title_with_different_category_and_topic_is_not_republished(self):
         def check():
             self.create(title="桌面依赖打包检查", category="打包")
-            self.assertEqual(self.prepare("another-topic", "桌面依赖打包检查", "CI"), "duplicate")
+            self.assertEqual(self.prepare("another-topic", "桌面依赖打包检查", "CI", urgent="yes"), "duplicate")
         self.action = check
         review.run_review(check="tests")
         self.assertEqual(len(json.loads(self.db.read_text())), 1)
@@ -185,7 +227,10 @@ class DirectReviewTest(unittest.TestCase):
         with patch.object(review, "list_issues", return_value=[]), self.assertRaisesRegex(RuntimeError, "reconcile"):
             review.run_review(slot="2026-12-14")
         original = self.db.read_text()
-        for field, value in [("labels", []), ("title", "[CI] 检查第一项"),
+        labels = json.loads(original)[0]["labels"]
+        other = {"name": "Q3-紧急不重要"}
+        for field, value in [("labels", []), ("labels", labels[:-1]), ("labels", labels + [other]),
+                             ("labels", labels[:-1] + [other]), ("title", "[CI] 检查第一项"),
                              ("body", json.loads(original)[0]["body"] + "changed"),
                              ("author", {"login": "different"}), ("state", "CLOSED")]:
             issues = json.loads(original)
@@ -196,6 +241,11 @@ class DirectReviewTest(unittest.TestCase):
         self.db.write_text(original)
         self.assertEqual(review.run_review(slot="2026-12-14")["status"], "published")
         self.codex.assert_called_once()
+
+    def test_legacy_journal_does_not_require_relabeling(self):
+        issue = {"labels": [{"name": name} for name in review.PUBLICATION_LABELS]}
+        self.assertTrue(review.matches_review_labels(issue, {"status": "pending"}))
+        self.assertFalse(review.matches_review_labels(issue, {"quadrant": "Q2-重要不紧急"}))
 
     def test_interrupted_partial_batch_reconciles_before_next_turn(self):
         self.complete = False

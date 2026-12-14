@@ -175,6 +175,7 @@ class ReviewAutomationTest(unittest.TestCase):
             sha = review.git(*git, "rev-parse", "HEAD").strip()
             source.write_text("\n" * 10)
             proposal = {"topic": "workspace-performance", "category": "性能", "title": "减少画布加载时间",
+                        "important": "yes", "urgent": "no", "impact": "影响画布首次加载", "timing": "可排期处理",
                         "finding": "发现", "change": "建议", "acceptance": "验收",
                         "references": [f"{source.name}#L2-L3"]}
             with patch.object(review, "BASE", "https://github.com/example/project"):

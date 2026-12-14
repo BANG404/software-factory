@@ -41,6 +41,13 @@ SOURCE_REFERENCE = re.compile(r"([^\x00-\x1f#]+)#L([1-9][0-9]{0,8})(?:-L([1-9][0
 MARKER = "software-factory-codex-improvement"
 REVIEW_LABEL = "software-factory-review"
 PUBLICATION_LABELS = ("enhancement", REVIEW_LABEL)
+# Keys are (important, urgent). Only the publisher assigns a quadrant label.
+QUADRANTS = {
+    ("yes", "yes"): "Q1-重要且紧急",
+    ("yes", "no"): "Q2-重要不紧急",
+    ("no", "yes"): "Q3-紧急不重要",
+    ("no", "no"): "Q4-不重要不紧急",
+}
 CHECKS = {
     "product": "产品与代码",
     "skills-docs": "Skill、文档与工作流",
@@ -206,15 +213,20 @@ def validate(proposal, worktree, sha):
     category = proposal.get("category")
     if not isinstance(category, str) or category not in CATEGORIES:
         raise ValueError("Choose one review category: " + ", ".join(CATEGORIES))
-    for name, limit in (("title", 100), ("finding", 650), ("change", 900), ("acceptance", 650)):
+    for axis in ("important", "urgent"):
+        if proposal.get(axis) not in ("yes", "no"):
+            raise ValueError(f"Choose yes or no for --{axis}")
+    for name, limit in (("title", 100), ("finding", 650), ("change", 900), ("acceptance", 650),
+                        ("impact", 150), ("timing", 150)):
         text = proposal.get(name)
         if (not isinstance(text, str) or not text.strip() or len(text) > limit
                 or UNSAFE_OUTPUT.search(text) or CREDENTIAL.search(text) or re.search(r"@[\w-]", text)):
             raise ValueError(f"Malformed proposal field: {name}")
-    title = proposal["title"]
-    if title.splitlines() != [title] or not re.search(r"[\u4e00-\u9fff]", title):
-        raise ValueError("Malformed Chinese Issue title")
-    if title.lstrip().startswith(("[", "【", "［")):
+    for name in ("title", "impact", "timing"):
+        text = proposal[name]
+        if text.splitlines() != [text] or not re.search(r"[\u4e00-\u9fff]", text):
+            raise ValueError(f"Expected one line of Chinese text for {name}")
+    if proposal["title"].lstrip().startswith(("[", "【", "［")):
         raise ValueError("Supply a title without a prefix. Use --category separately")
     references = proposal.get("references")
     if not isinstance(references, list) or not 1 <= len(references) <= 5:
@@ -268,6 +280,15 @@ def has_labels(issue, required):
     return set(required) <= {label["name"] for label in issue.get("labels", [])}
 
 
+def matches_review_labels(issue, entry):
+    if not has_labels(issue, PUBLICATION_LABELS):
+        return False
+    if "quadrant" not in entry:
+        return True  # Recover a write prepared before quadrant labels were introduced.
+    assigned = {label["name"] for label in issue["labels"]}
+    return assigned.intersection(QUADRANTS.values()) == {entry["quadrant"]}
+
+
 def topic_marker(topic):
     fingerprint = hashlib.sha256(topic.encode()).hexdigest()[:20]
     return f"<!-- {MARKER}:{fingerprint} -->"
@@ -294,7 +315,8 @@ def prepare(proposal, config, journal):
         raise RuntimeError("Review is already complete")
     state = json.loads(STATE.read_text()) if STATE.exists() else {"published": {}}
     title = f"[{proposal['category']}] {proposal['title'].strip()}"
-    entry = {"topic": topic, "title": title}
+    quadrant = QUADRANTS[proposal["important"], proposal["urgent"]]
+    entry = {"topic": topic, "title": title, "quadrant": quadrant}
     if config["dry_run"]:
         save(path, {**entry, "status": "dry-run"})
         return "dry-run"
@@ -308,14 +330,19 @@ def prepare(proposal, config, journal):
         if marker in existing["body"] or title_key(existing["title"]) == key:
             save(path, {**entry, "status": "already-filed", "url": existing["url"]})
             return "duplicate"
-    for label in PUBLICATION_LABELS:
+    labels = (*PUBLICATION_LABELS, quadrant)
+    for label in labels:
         api(f"repos/{REPO}/labels/{quote(label, safe='')}")
     if branch_sha(BRANCH) != sha:
         save(path, {**entry, "status": "source-advanced"})
         return "source-advanced"
     sources = "\n".join(f"- {url}" for url in references)
     body = (
-        f"{marker}\n\n巡检范围为{CHECKS[check]}。\n\n## 发现\n\n{proposal['finding'].strip()}\n\n"
+        f"{marker}\n\n巡检范围为{CHECKS[check]}。\n\n"
+        f"**四象限判断**　{quadrant}\n\n"
+        f"- **影响**　{proposal['impact'].strip()}\n"
+        f"- **时效**　{proposal['timing'].strip()}\n\n"
+        f"## 发现\n\n{proposal['finding'].strip()}\n\n"
         f"## 建议改动\n\n{proposal['change'].strip()}\n\n"
         f"## 验收标准\n\n{proposal['acceptance'].strip()}\n\n"
         f"## 证据\n\n审查基线为 `{BRANCH}` 的 `{sha}`。\n\n"
@@ -326,7 +353,7 @@ def prepare(proposal, config, journal):
     save(path, {**entry, "status": "pending", "body_sha256": hashlib.sha256(body.encode()).hexdigest()})
     return shlex.join(["GH_HOST=github.com", "GH_PROMPT_DISABLED=1", GH, "issue", "create",
                        "--repo", REPO, "--title", title, "--body-file", str(body_path),
-                       "--label", ",".join(PUBLICATION_LABELS)])
+                       "--label", ",".join(labels)])
 
 
 def review_prompt(config, session):
@@ -339,7 +366,8 @@ def review_prompt(config, session):
         mode = (
             "LIVE. You are authorized to create only validated review Issues in the specified repository. "
             "For each approved finding, execute the exact gh issue create command printed by preflight yourself, "
-            "once, immediately. Verify the returned URL, title, body, state and both labels with gh issue view "
+            "once, immediately. Verify the returned URL, title, body, state and all three labels "
+            "(including exactly one matching quadrant) with gh issue view "
             "before preparing another finding. If the result is ambiguous, look up the marker on GitHub. "
             "Never rerun create. On a retry, skip already verified Issues from this session."
         )
@@ -369,7 +397,7 @@ def collect(journal, state, day, check, dry_run):
             issue = matches[0]
             body = issue["body"].replace("\r\n", "\n").rstrip() + "\n"
             if (not LINK.fullmatch(issue["url"]) or issue["state"] != "OPEN"
-                    or issue["title"] != entry["title"] or not has_labels(issue, PUBLICATION_LABELS)
+                    or issue["title"] != entry["title"] or not matches_review_labels(issue, entry)
                     or (login and issue["author"]["login"].casefold() != login.casefold())
                     or hashlib.sha256(body.encode()).hexdigest() != entry["body_sha256"]):
                 raise RuntimeError("Published Issue did not match the prepared finding")

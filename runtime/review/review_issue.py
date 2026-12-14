@@ -12,7 +12,8 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser()
     parser.add_argument("session", type=Path)
-    for field in ("topic", "category", "title", "finding", "change", "acceptance"):
+    for field in ("topic", "category", "title", "finding", "change", "acceptance",
+                  "important", "urgent", "impact", "timing"):
         parser.add_argument("--" + field, required=True)
     parser.add_argument("--reference", dest="references", action="append", required=True)
     args = vars(parser.parse_args())
