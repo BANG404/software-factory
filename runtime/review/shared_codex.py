@@ -90,7 +90,7 @@ def verify_thread(thread, checkout, thread_id=None):
         raise AppServerError("Shared Codex returned a different native review session")
 
 
-async def open_review_thread(client, checkout, thread_id):
+async def open_review_thread(client, checkout, thread_id, pending=None):
     if thread_id:
         try:
             response = await asyncio.wait_for(client.request("thread/resume", {
@@ -112,6 +112,8 @@ async def open_review_thread(client, checkout, thread_id):
                 raise error
         else:
             verify_thread(response["thread"], checkout, thread_id)
+            if response["thread"].get("status", {}).get("type") == "active" and not pending:
+                raise AppServerError("Review session already has an unbound active turn")
             return thread_id
 
     # The first turn materializes the history, so keep the creating connection open.
@@ -123,19 +125,22 @@ async def open_review_thread(client, checkout, thread_id):
     return thread["id"]
 
 
-async def review_turn(node, socket, checkout, thread_id, title, prompt, schema, settings, bind):
+async def review_turn(node, socket, checkout, thread_id, title, prompt, settings, bind,
+                      *, journal, pending=None, remember=None):
     async with connect(node, socket) as client:
-        thread_id = await open_review_thread(client, checkout, thread_id)
+        original = thread_id
+        thread_id = await open_review_thread(client, checkout, thread_id, pending)
+        if pending and thread_id != original:
+            raise AppServerError("Pending review lost its original session")
         bind(thread_id)
         await asyncio.wait_for(client.request("thread/name/set", {
             "threadId": thread_id, "name": REVIEW_TITLE_PREFIX + title,
         }), timeout=15)
-        turn_id = None
-        last = None
+        turn_id = pending
         completed = None
 
         def observe(event):
-            nonlocal turn_id, last, completed
+            nonlocal turn_id, completed
             params = event.get("params") or {}
             if params.get("threadId") != thread_id:
                 return
@@ -145,34 +150,37 @@ async def review_turn(node, socket, checkout, thread_id, title, prompt, schema, 
                 turn_id = turn["id"]
             if not turn_id or (params.get("turnId") or turn.get("id")) != turn_id:
                 return
-            if kind == "item/completed" and params["item"]["type"] == "agentMessage":
-                last = params["item"]["text"]
             if kind == "turn/completed":
                 completed = turn["status"]
 
-        async def execute():
-            nonlocal turn_id
+        if pending:
+            # Resume the subscription first, then reconcile completion during a disconnect.
+            snapshot = await client.request("thread/read", {
+                "threadId": thread_id, "includeTurns": True,
+            }, on_event=observe)
+            thread = snapshot["thread"]
+            verify_thread(thread, checkout, thread_id)
+            if not thread["turns"] or thread["turns"][-1]["id"] != pending:
+                raise AppServerError("Expected the original review turn at the end of the session")
+            turn = thread["turns"][-1]
+            if turn["status"] != "inProgress":
+                completed = turn["status"]
+        else:
             response = await client.request("turn/start", {
                 **settings, "threadId": thread_id, "cwd": str(checkout), "approvalPolicy": "never",
-                "sandboxPolicy": {"type": "workspaceWrite", "networkAccess": True, "writableRoots": [str(checkout)]},
-                "input": [{"type": "text", "text": prompt}], "outputSchema": schema,
+                "sandboxPolicy": {"type": "workspaceWrite", "networkAccess": True,
+                                  "writableRoots": [str(checkout), str(journal)]},
+                "input": [{"type": "text", "text": prompt}],
             }, on_event=observe)
             returned_id = response["turn"]["id"]
             if turn_id and turn_id != returned_id:
                 raise AppServerError("Shared Codex returned a different turn")
             turn_id = returned_id
-            while completed is None:
-                observe(await client.receive())
-
-        try:
-            await asyncio.wait_for(execute(), timeout=600)
-        except TimeoutError:
-            if turn_id and completed is None:
-                with suppress(AppServerError, TimeoutError):
-                    await asyncio.wait_for(client.request("turn/interrupt", {
-                        "threadId": thread_id, "turnId": turn_id,
-                    }), timeout=10)
-            raise
-        if completed != "completed" or not last:
-            raise AppServerError(f"Shared Codex turn ended {completed} without a final reply")
-        return json.loads(last)
+            if remember:
+                remember(turn_id)
+        while completed is None:
+            observe(await client.receive())
+        if remember:
+            remember(None)
+        if completed != "completed":
+            raise AppServerError(f"Shared Codex turn ended {completed}")

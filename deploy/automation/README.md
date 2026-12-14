@@ -22,11 +22,19 @@ Git worktree allocation under the Codex worktree directory, pins the new
 checkout to the verified source commit, and opens a persistent chat through
 the shared App Server. The real task is the first turn. The same
 revision is eligible each day because evidence can change between runs. Codex
-uses both open and closed issues to identify existing proposals. The publisher
-validates source locations against the pinned commit and rechecks the branch tip
-and duplicates before each publication. Codex chooses how many independent
-findings warrant Issues, including zero. The review receipt records the
-publication outcome for each attempted proposal.
+uses both open and closed issues to identify existing proposals. The agent runs
+the preflight command for each finding and executes the returned `gh issue create`
+command directly. It reads the Issue back with `gh issue view` before moving
+on. Preflight checks the publishing identity, pinned source locations, branch
+tip, labels, content and duplicates. It saves the proposed body and a pending
+record before returning a shell-quoted command. The agent can file zero or
+more Issues. A dry run returns no create command.
+
+The agent marks the review complete locally and ends silently. The consumer
+uses the turn completion event and the local marker, ignoring chat text.
+It checks pending records against GitHub before recording the results in
+the shared publication ledger. Keep the per-review session directory and
+the ledger together when moving state.
 
 ## Build and configure
 
@@ -88,13 +96,11 @@ model_reasoning_effort = "ultra"
 service_tier = "default"
 ```
 
-The review turn receives the requested check and its instructions. The agent
-gathers source, Issue, and Actions evidence with its tools. The publisher
-checks Issue identity, source references, and the current branch tip before
-publication.
+Include `review_issue.py` with the consumer. The shared Codex session must
+be able to run the configured GitHub CLI with the same authenticated user.
+Only the issue journal for this session is added to the writable roots.
 Create the `software-factory-review` and `enhancement` labels in the target
-repository before enabling publication. The publisher adds both to review
-Issues. Fix authorization is granted separately through the executor label.
+repository before enabling publication. The preflight command includes both labels. Fix authorization is granted separately through the executor label.
 
 Adapt the CronJob examples to mount the release and the same host queue
 directory used by the review service. Each CronJob only needs Python and
@@ -102,6 +108,18 @@ write access to that queue. The `.path` unit starts the review service when
 a completed enqueue becomes visible. Requests are unique per review and local
 schedule date. The host retains separate completed and failed receipts and a
 shared publication ledger.
+
+Review turns wait for completion events without a runtime limit. The consumer
+locks only other consumers. Enqueueing stays available throughout the review.
+Failures retry after 1, 5 and 15 minutes, preserving the schedule date across
+restarts and midnight. The pending request stores each failure and the next
+attempt time. After the fourth failure inspect the failed receipt and journal.
+A disconnected turn is reconciled by its saved session and turn IDs. A retry reuses
+the same review session, checkout and journal. If the branch advances, stop
+creating Issues for the old revision. Uncertain writes must match a single
+open GitHub Issue with the prepared marker, title, body, labels and configured
+author before another turn can start. Investigate unresolved writes before
+manually requeueing a failed request.
 
 ## Cut over an existing installation
 

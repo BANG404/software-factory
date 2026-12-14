@@ -1,13 +1,15 @@
 import argparse
 import asyncio
-from datetime import datetime
+from datetime import date, datetime
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shlex
 import subprocess
+import sys
 import tempfile
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
@@ -75,7 +77,7 @@ def branch_sha(branch):
 
 def list_issues(state="open", *, limit=150):
     rows = json.loads(gh("issue", "list", "--repo", REPO, "--state", state,
-                         "--limit", str(limit), "--json", "title,body,url,labels"))
+                         "--limit", str(limit), "--json", "title,body,url,labels,state,author"))
     if len(rows) >= limit and state == "open":
         raise RuntimeError("Open Issue list reached the review limit")
     return rows
@@ -122,7 +124,7 @@ def codex_project():
     return project
 
 
-def review_worktree(sha, check, *, dry_run=False):
+def review_worktree(sha, check, *, dry_run=False, slot=None):
     if not SHA.fullmatch(sha) or check not in CHECKS:
         raise ValueError("Invalid review worktree base or check")
     project = codex_project()
@@ -133,7 +135,7 @@ def review_worktree(sha, check, *, dry_run=False):
     receipts.mkdir(mode=0o700, parents=True, exist_ok=True)
     if dry_run:
         receipts = Path(tempfile.mkdtemp(prefix=f"{check}-preview-", dir=receipts))
-    day = datetime.now(ZONE).date().isoformat()
+    day = slot or datetime.now(ZONE).date().isoformat()
     receipt = receipts / f"{day}-{check}-{sha}.json"
     request = {
         **executor["nativeWorktree"], "endpoint": executor["sharedDaemonSocket"],
@@ -157,7 +159,7 @@ def review_worktree(sha, check, *, dry_run=False):
                                "instructions_sha256": hashlib.sha256(instructions.read_bytes()).hexdigest()}
 
 
-def run_codex(worktree, receipt, message, title, bind):
+def run_codex(worktree, receipt, message, title, bind, journal):
     home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
     allocation = json.loads(receipt.read_text())
 
@@ -166,39 +168,18 @@ def run_codex(worktree, receipt, message, title, bind):
         save(receipt, allocation)
         bind(thread_id)
 
+    def remember(turn_id):
+        if turn_id:
+            allocation["pendingTurn"] = turn_id
+        else:
+            allocation.pop("pendingTurn", None)
+        save(receipt, allocation)
+
     return asyncio.run(review_turn(
         NODE, shared_socket(), worktree, allocation.get("threadId"), title, message,
-        json.loads((ROOT / "decision-schema.json").read_text()), turn_settings(home, CODEX_PROFILE), bind_thread,
+        turn_settings(home, CODEX_PROFILE), bind_thread, journal=journal,
+        pending=allocation.get("pendingTurn"), remember=remember,
     ))
-
-
-def ask_codex(sha, check, title, bind, dry_run):
-    task = (ROOT / "prompt.txt").read_text()
-    message = f"Run the `{check}` check.\n\n{task}"
-    worktree, allocation, receipt = review_worktree(sha, check, dry_run=dry_run)
-    decision = run_codex(worktree, allocation, message, title, bind)
-    try:
-        references = validate_decision(decision, worktree, sha)
-    except ValueError:
-        correction = (
-            "Correct the structured review result from your previous turn. Preserve its evidence and findings "
-            "where they meet the review instructions. Use the manifest path or unscoped name for scoped packages. "
-            "Verify all source paths and lines from the repository root and check each output field. "
-            "Return the complete corrected result."
-        )
-        decision = run_codex(worktree, allocation, correction, title, bind)
-        references = validate_decision(decision, worktree, sha)
-    return decision, receipt, references
-
-
-def validate_decision(decision, worktree, sha):
-    observation = decision["observation"]
-    if not isinstance(observation, str) or not observation.strip() or len(observation) > 400:
-        raise ValueError("Review must record a bounded observation for the active check")
-    proposals = decision["proposals"]
-    if not isinstance(proposals, list):
-        raise ValueError("Review proposals must be an array")
-    return [validate(proposal, worktree, sha) for proposal in proposals]
 
 
 def validate(proposal, worktree, sha):
@@ -266,20 +247,43 @@ def has_labels(issue, required):
     return set(required) <= {label["name"] for label in issue.get("labels", [])}
 
 
-def publish(proposal, sha, references, state, day, check):
-    topic = proposal["topic"]
+def topic_marker(topic):
     fingerprint = hashlib.sha256(topic.encode()).hexdigest()[:20]
-    marker = f"<!-- {MARKER}:{fingerprint} -->"
+    return f"<!-- {MARKER}:{fingerprint} -->"
+
+
+def prepare(proposal, config, journal):
+    sha, check = config["sha"], config["check"]
+    references = validate(proposal, Path(config["worktree"]), sha)
+    topic = proposal["topic"]
+    path = journal / f"{topic}.json"
+    if path.exists():
+        prior = json.loads(path.read_text())
+        if prior["status"] == "pending":
+            raise RuntimeError("Already prepared. Reconcile the original Issue before continuing")
+        return prior["status"] if prior["status"] in ("dry-run", "source-advanced") else "duplicate"
+    if (journal / "done").exists():
+        raise RuntimeError("Review is already complete")
+    state = json.loads(STATE.read_text()) if STATE.exists() else {"published": {}}
     title = f"[优化] {proposal['title'].strip()}"
+    entry = {"topic": topic, "title": title}
+    if config["dry_run"]:
+        save(path, {**entry, "status": "dry-run"})
+        return "dry-run"
+    verify_publisher()
+    marker = topic_marker(topic)
     if topic in state["published"]:
-        return {"status": "already-published", "url": state["published"][topic]["url"]}
+        save(path, {**entry, "status": "already-published", "url": state["published"][topic]["url"]})
+        return "duplicate"
     for existing in list_issues() + list_issues("closed"):
         if marker in existing["body"] or existing["title"].strip().casefold() == title.casefold():
-            return {"status": "already-filed", "url": existing["url"]}
+            save(path, {**entry, "status": "already-filed", "url": existing["url"]})
+            return "duplicate"
     for label in PUBLICATION_LABELS:
         api(f"repos/{REPO}/labels/{quote(label, safe='')}")
     if branch_sha(BRANCH) != sha:
-        return {"status": "source-advanced"}
+        save(path, {**entry, "status": "source-advanced"})
+        return "source-advanced"
     sources = "\n".join(f"- {url}" for url in references)
     body = (
         f"{marker}\n\n巡检范围为{CHECKS[check]}。\n\n## 发现\n\n{proposal['finding'].strip()}\n\n"
@@ -288,29 +292,70 @@ def publish(proposal, sha, references, state, day, check):
         f"## 证据\n\n审查基线为 `{BRANCH}` 的 `{sha}`。\n\n"
         f"{sources}\n\n由软件工厂定时巡检生成。\n"
     )
-    state["pending"] = {"marker": marker, "topic": topic, "day": day, "base_sha": sha, "check": check,
-                        "labels": list(PUBLICATION_LABELS)}
-    save(STATE, state)
-    with tempfile.TemporaryDirectory(prefix="factory-issue-") as temporary:
-        path = Path(temporary) / "issue.md"
-        path.write_text(body)
-        url = gh("issue", "create", "--repo", REPO, "--title", title, "--body-file", str(path),
-                 "--label", ",".join(PUBLICATION_LABELS))
-    match = LINK.fullmatch(url)
-    if not match:
-        raise RuntimeError("GitHub did not return an Issue URL")
-    issue = json.loads(gh("issue", "view", match[1], "--repo", REPO,
-                          "--json", "url,body,labels,state"))
-    if (issue["url"] != url or marker not in issue["body"] or issue["state"] != "OPEN"
-            or not has_labels(issue, PUBLICATION_LABELS)):
-        raise RuntimeError("Published Issue did not match the stored proposal")
-    state["published"][topic] = {"url": url, "day": day, "check": check}
-    state.pop("pending")
-    save(STATE, state)
-    return {"status": "published", "url": url}
+    body_path = path.with_suffix(".md")
+    body_path.write_text(body)
+    save(path, {**entry, "status": "pending", "body_sha256": hashlib.sha256(body.encode()).hexdigest()})
+    return shlex.join(["GH_HOST=github.com", "GH_PROMPT_DISABLED=1", GH, "issue", "create",
+                       "--repo", REPO, "--title", title, "--body-file", str(body_path),
+                       "--label", ",".join(PUBLICATION_LABELS)])
 
 
-def run_review(*, check="product", dry_run=False):
+def review_prompt(config, session):
+    command_line = shlex.join([sys.executable, "-I", "-B", str(ROOT / "review_issue.py"), str(session)])
+    done = shlex.join(["touch", "--", str(session.parent / "issues" / "done")])
+    if config["dry_run"]:
+        mode = "DRY RUN. Only read GitHub. Never create Issues or make any external writes."
+    else:
+        mode = (
+            "LIVE. You are authorized to create only validated review Issues in the specified repository. "
+            "For each approved finding, execute the exact gh issue create command printed by preflight yourself, "
+            "once, immediately. Verify the returned URL, title, body, state and both labels with gh issue view "
+            "before preparing another finding. If the result is ambiguous, look up the marker on GitHub. "
+            "Never rerun create. On a retry, skip already verified Issues from this session."
+        )
+    return (f"Run the `{config['check']}` check for {REPO} at {BRANCH} {config['sha']}.\n"
+            f"{mode}\nPreflight: {command_line}\nCompletion: {done}\n\n"
+            + (ROOT / "prompt.txt").read_text())
+
+
+def collect(journal, state, day, check, dry_run):
+    entries = [json.loads(path.read_text()) for path in sorted(journal.glob("*.json"))]
+    for item in entries:
+        if not re.fullmatch(r"[a-z0-9-]{8,72}", item["topic"]):
+            raise ValueError("Invalid review topic")
+        if item["status"] == "published" and state["published"].get(item["topic"], {}).get("url") != item["url"]:
+            raise RuntimeError("Missing verified publication")
+    pending = [item for item in entries if item["status"] == "pending"]
+    if pending:
+        if dry_run:
+            raise RuntimeError("Unexpected publication in preview")
+        issues = list_issues("all")
+        login = os.environ.get("SOFTWARE_FACTORY_GITHUB_LOGIN")
+        for entry in pending:
+            marker = topic_marker(entry["topic"])
+            matches = [issue for issue in issues if marker in issue["body"]]
+            if len(matches) != 1:
+                raise RuntimeError("Cannot uniquely reconcile the prepared Issue")
+            issue = matches[0]
+            body = issue["body"].replace("\r\n", "\n").rstrip() + "\n"
+            if (not LINK.fullmatch(issue["url"]) or issue["state"] != "OPEN"
+                    or issue["title"] != entry["title"] or not has_labels(issue, PUBLICATION_LABELS)
+                    or (login and issue["author"]["login"].casefold() != login.casefold())
+                    or hashlib.sha256(body.encode()).hexdigest() != entry["body_sha256"]):
+                raise RuntimeError("Published Issue did not match the prepared finding")
+            entry.update(status="published", url=issue["url"])
+            state["published"][entry["topic"]] = {"url": issue["url"], "day": day, "check": check}
+        save(STATE, state)
+        for entry in pending:
+            save(journal / f"{entry['topic']}.json", entry)
+    status = next((s for s in ("source-advanced", "published", "dry-run", "already-filed", "already-published")
+                   if any(item["status"] == s for item in entries)), "no-proposal")
+    return {"status": status, "proposals": entries}
+
+
+def run_review(*, check="product", dry_run=False, slot=None):
+    if slot is not None and date.fromisoformat(slot).isoformat() != slot:
+        raise ValueError("Invalid review date")
     if check not in CHECKS:
         raise ValueError("Unknown review check")
     if not SLUG.fullmatch(REPO) or not re.fullmatch(r"[a-zA-Z0-9._/-]+", BRANCH):
@@ -319,46 +364,62 @@ def run_review(*, check="product", dry_run=False):
     with (STATE_DIRECTORY / "review.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         state = json.loads(STATE.read_text()) if STATE.exists() else {"published": {}}
-        sha = branch_sha(BRANCH)
         kind = "last-dry-run" if dry_run else "last-run"
         suffix = "" if check == "product" else f"-{check}"
         receipt = STATE_DIRECTORY / f"{kind}{suffix}.json"
         if not dry_run:
             verify_publisher()
             reconcile(state)
-        day = datetime.now(ZONE).date().isoformat()
-        record = {"day": day, "check": check, "sources": {"base": sha}}
+        day = slot or datetime.now(ZONE).date().isoformat()
+        previous = json.loads(receipt.read_text()) if slot and not dry_run and receipt.exists() else {}
+        resume = previous.get("day") == day and previous.get("check") == check and "session" in previous
+        if resume and previous.get("complete"):
+            return {**previous["result"], "thread_id": previous["thread_id"]}
+        sha = previous["sources"]["base"] if resume else branch_sha(BRANCH)
+        worktree, allocation, evidence = review_worktree(sha, check, dry_run=dry_run, slot=slot)
+        if resume:
+            session = Path(previous["session"])
+            config = json.loads(session.read_text())
+            if (config["worktree"] != str(worktree) or config["REPOSITORY"] != REPO
+                    or config["sha"] != sha or config["check"] != check or config["dry_run"] != dry_run):
+                raise RuntimeError("Review session binding changed")
+        else:
+            session = Path(tempfile.mkdtemp(dir=STATE_DIRECTORY, prefix=f"{day}-{check}-")) / "session.json"
+            config = {"REPOSITORY": REPO, "BASE_BRANCH": BRANCH, "GH": GH, "GIT": GIT,
+                      "GITHUB_LOGIN": os.environ.get("SOFTWARE_FACTORY_GITHUB_LOGIN", ""),
+                      "REVIEW_STATE": str(STATE_DIRECTORY.resolve()), "sha": sha, "check": check,
+                      "worktree": str(worktree), "dry_run": dry_run}
+            save(session, config)
+            (session.parent / "issues").mkdir(mode=0o700)
+        journal = session.parent / "issues"
+        record = previous if resume else {"day": day, "check": check, "sources": {"base": sha},
+                                          "worktree": evidence, "session": str(session)}
 
         def bind(thread_id):
             record.update(thread_id=thread_id, result={"status": "running"})
             save(receipt, record)
 
         try:
-            decision, worktree, references = ask_codex(sha, check, f"{day} · {CHECKS[check]}", bind, dry_run)
+            pending = json.loads(allocation.read_text()).get("pendingTurn")
+            if resume and not pending and not record.get("turn_completed"):
+                # Never start another writer until every previous intent is accounted for.
+                collect(journal, state, day, check, dry_run)
+            if pending or not record.get("turn_completed"):
+                if not pending:
+                    (journal / "done").unlink(missing_ok=True)
+                run_codex(worktree, allocation, review_prompt(config, session), f"{day} · {CHECKS[check]}",
+                          bind, journal)
+                record["turn_completed"] = (journal / "done").is_file()
+                save(receipt, record)
+            result = collect(journal, state, day, check, dry_run)
+            if not record["turn_completed"]:
+                raise RuntimeError("Agent did not complete the review")
         except Exception:
             if "thread_id" in record:
                 record["result"] = {"status": "failed"}
                 save(receipt, record)
             raise
-        proposals = decision["proposals"]
-        results = []
-        result = {"status": "no-proposal", "proposals": results}
-        record.update(worktree=worktree, decision=decision, result=result, references=references)
-        for proposal, sources in zip(proposals, references, strict=True):
-            try:
-                outcome = {"status": "dry-run"} if dry_run else publish(proposal, sha, sources, state, day, check)
-            except Exception:
-                result["status"] = "failed"
-                results.append({"topic": proposal["topic"], "title": proposal["title"], "status": "failed"})
-                save(receipt, record)
-                raise
-            results.append({"topic": proposal["topic"], "title": proposal["title"], **outcome})
-            if outcome["status"] == "source-advanced":
-                result["status"] = "source-advanced"
-                break
-            if result["status"] != "published":
-                result["status"] = outcome["status"]
-            save(receipt, record)
+        record.update(result=result, complete=True)
         if check == "product" and not dry_run and result["status"] != "source-advanced":
             state["last_reviewed_sha"] = sha
             save(STATE, state)
@@ -372,7 +433,7 @@ def main():
     parser.add_argument("--dry-run", action="store_true", required=True)
     parser.add_argument("--check", choices=CHECKS, default="product")
     args = parser.parse_args()
-    print(json.dumps(run_review(check=args.check, dry_run=args.dry_run), ensure_ascii=False), flush=True)
+    run_review(check=args.check, dry_run=args.dry_run)
 
 
 if __name__ == "__main__":
