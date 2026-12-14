@@ -11,6 +11,11 @@ Search open and closed GitHub Issues for existing reports and earlier proposals 
 
 Write each Issue in Simplified Chinese. Use one to five precise sources from the repository root, formatted as path#L12 or path#L12-L20. Verify the paths and lines in the pinned checkout. The preflight command converts them to permanent links. Keep URLs, mentions, machine paths, credentials, user data, and raw logs out of the Issue text. Refer to scoped packages by their manifest path or unscoped name. Use a stable lowercase ASCII topic slug of 8 to 72 characters made of letters, digits, and hyphens. Base it on the root problem. The title omits the leading label and is at most 100 characters. Limit the finding and acceptance fields to 650 characters each and the change field to 900.
 
-Work on one finding at a time. Run the supplied preflight command with --topic SLUG --title TITLE --finding FINDING --change CHANGE --acceptance ACCEPTANCE and one --reference PATH#L... per citation. Quote every argument as literal data. Correct rejected input before continuing. Skip duplicates. Stop on source-advanced. Do not bypass preflight, edit the generated files, or repeat an uncertain write.
+Choose one category per finding based on the primary change a reviewer must assess. The scheduled check does not determine the category. Use the most specific match and keep the same category for similar findings. Start the title with the affected component or workflow and describe the concrete problem or outcome. Preflight adds the bracketed prefix. Pass the exact category name without brackets.
+{categories}
+
+For example, within a tests review use 测试 for missing browser scenarios, CI for a gate silently skipping an entire suite, 打包 for packaged dependency checks, and 本地验证 for files missed by local test selection.
+
+Work on one finding at a time. Run the supplied preflight command with --topic SLUG --category CATEGORY --title TITLE --finding FINDING --change CHANGE --acceptance ACCEPTANCE and one --reference PATH#L... per citation. Quote every argument as literal data. Correct rejected input before continuing. Skip duplicates. Stop on source-advanced. Do not bypass preflight, edit the generated files, or repeat an uncertain write.
 
 After all findings have been handled, including zero findings or source-advanced, run the supplied completion command once. On unresolved failure leave the check incomplete. End the turn silently. Do not send a final message, JSON, a report, or a summary.

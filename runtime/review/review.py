@@ -46,6 +46,21 @@ CHECKS = {
     "skills-docs": "Skill、文档与工作流",
     "tests": "测试与 CI",
 }
+CATEGORIES = {
+    "缺陷": "incorrect product behavior, reliability failures or data loss",
+    "安全": "access control, privacy or unsafe operations",
+    "性能": "latency, throughput or resource use",
+    "体验": "usability or accessibility",
+    "维护": "code structure, dependencies or maintainability",
+    "文档": "incorrect or missing instructions, Skill guidance or examples",
+    "流程": "development workflow, automation or handoffs",
+    "测试": "missing scenarios, assertions, fixtures or browser regression coverage",
+    "本地验证": "local verification commands, affected checks or input selection",
+    "CI": "gate execution, skipped suites, job dependencies or CI reporting",
+    "打包": "builds, bundled dependencies or packaging checks",
+    "发布": "promotion, deployment, rollback or release acceptance",
+}
+REVIEW_PREFIXES = {f"[{category}]".casefold() for category in CATEGORIES} | {"[优化]"}
 LINK = re.compile(re.escape(BASE) + r"/issues/([1-9][0-9]*)")
 UNSAFE_OUTPUT = re.compile(r"https?://|<!--|<\s*(?:img|iframe|script|details)\b", re.IGNORECASE)
 
@@ -188,13 +203,19 @@ def validate(proposal, worktree, sha):
     topic = proposal.get("topic")
     if not isinstance(topic, str) or not re.fullmatch(r"[a-z0-9-]{8,72}", topic):
         raise ValueError("Malformed proposal topic")
+    category = proposal.get("category")
+    if not isinstance(category, str) or category not in CATEGORIES:
+        raise ValueError("Choose one review category: " + ", ".join(CATEGORIES))
     for name, limit in (("title", 100), ("finding", 650), ("change", 900), ("acceptance", 650)):
         text = proposal.get(name)
         if (not isinstance(text, str) or not text.strip() or len(text) > limit
                 or UNSAFE_OUTPUT.search(text) or CREDENTIAL.search(text) or re.search(r"@[\w-]", text)):
             raise ValueError(f"Malformed proposal field: {name}")
-    if "\n" in proposal["title"] or not re.search(r"[\u4e00-\u9fff]", proposal["title"]):
+    title = proposal["title"]
+    if title.splitlines() != [title] or not re.search(r"[\u4e00-\u9fff]", title):
         raise ValueError("Malformed Chinese Issue title")
+    if title.lstrip().startswith(("[", "【", "［")):
+        raise ValueError("Supply a title without a prefix. Use --category separately")
     references = proposal.get("references")
     if not isinstance(references, list) or not 1 <= len(references) <= 5:
         raise ValueError("Proposal must cite one to five locations in the reviewed source")
@@ -252,6 +273,13 @@ def topic_marker(topic):
     return f"<!-- {MARKER}:{fingerprint} -->"
 
 
+def title_key(title):
+    """Keep duplicate detection stable when a review is reclassified."""
+    text = title.strip().casefold()
+    prefix, separator, rest = text.partition("]")
+    return rest.lstrip() if prefix + separator in REVIEW_PREFIXES else text
+
+
 def prepare(proposal, config, journal):
     sha, check = config["sha"], config["check"]
     references = validate(proposal, Path(config["worktree"]), sha)
@@ -265,7 +293,7 @@ def prepare(proposal, config, journal):
     if (journal / "done").exists():
         raise RuntimeError("Review is already complete")
     state = json.loads(STATE.read_text()) if STATE.exists() else {"published": {}}
-    title = f"[优化] {proposal['title'].strip()}"
+    title = f"[{proposal['category']}] {proposal['title'].strip()}"
     entry = {"topic": topic, "title": title}
     if config["dry_run"]:
         save(path, {**entry, "status": "dry-run"})
@@ -275,8 +303,9 @@ def prepare(proposal, config, journal):
     if topic in state["published"]:
         save(path, {**entry, "status": "already-published", "url": state["published"][topic]["url"]})
         return "duplicate"
+    key = title_key(title)
     for existing in list_issues() + list_issues("closed"):
-        if marker in existing["body"] or existing["title"].strip().casefold() == title.casefold():
+        if marker in existing["body"] or title_key(existing["title"]) == key:
             save(path, {**entry, "status": "already-filed", "url": existing["url"]})
             return "duplicate"
     for label in PUBLICATION_LABELS:
@@ -301,6 +330,7 @@ def prepare(proposal, config, journal):
 
 
 def review_prompt(config, session):
+    categories = "\n".join(f"- {name}: {description}" for name, description in CATEGORIES.items())
     command_line = shlex.join([sys.executable, "-I", "-B", str(ROOT / "review_issue.py"), str(session)])
     done = shlex.join(["touch", "--", str(session.parent / "issues" / "done")])
     if config["dry_run"]:
@@ -315,7 +345,7 @@ def review_prompt(config, session):
         )
     return (f"Run the `{config['check']}` check for {REPO} at {BRANCH} {config['sha']}.\n"
             f"{mode}\nPreflight: {command_line}\nCompletion: {done}\n\n"
-            + (ROOT / "prompt.txt").read_text())
+            + (ROOT / "prompt.txt").read_text().replace("{categories}", categories))
 
 
 def collect(journal, state, day, check, dry_run):

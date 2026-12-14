@@ -102,6 +102,13 @@ Only the issue journal for this session is added to the writable roots.
 Create the `software-factory-review` and `enhancement` labels in the target
 repository before enabling publication. The preflight command includes both labels. Fix authorization is granted separately through the executor label.
 
+Each finding requires a single `--category` from the list in the review prompt.
+Choose it by the primary change under review, independently of the scheduled
+check. Preflight adds the category in brackets to the plain title. The topic
+and marker stay independent of the category. Duplicate checks ignore known
+review prefixes, including the legacy prefix. Publication recovery still
+requires the exact prepared title.
+
 Adapt the CronJob examples to mount the release and the same host queue
 directory used by the review service. Each CronJob only needs Python and
 write access to that queue. The `.path` unit starts the review service when

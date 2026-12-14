@@ -88,14 +88,16 @@ class DirectReviewTest(unittest.TestCase):
         if self.complete:
             subprocess.run(shlex.split(message.split("Completion: ")[1].splitlines()[0]), check=True)
 
-    def prepare(self, topic="first-topic", title="检查第一项"):
+    def prepare(self, topic="first-topic", title="检查第一项", category="测试"):
         args = self.preflight + ["--topic", topic, "--title", title, "--reference", "example.py#L1",
                                  "--finding", "发现", "--change", "建议", "--acceptance", "验收"]
-        return subprocess.check_output(args, text=True).strip()
+        if category is not None:
+            args.extend(["--category", category])
+        return subprocess.check_output(args, text=True, stderr=subprocess.PIPE).strip()
 
-    def create(self, topic="first-topic", title="检查第一项"):
+    def create(self, topic="first-topic", title="检查第一项", category="测试"):
         before = self.db.read_text()
-        command = self.prepare(topic, title)
+        command = self.prepare(topic, title, category)
         self.assertEqual(self.db.read_text(), before)
         self.assertIn("issue create", command)
         self.assertIn("--label enhancement,software-factory-review", command)
@@ -107,7 +109,7 @@ class DirectReviewTest(unittest.TestCase):
             self.assertIn("gh issue create", self.prompt)
             self.assertIn("gh issue view", self.prompt)
             self.create(title="检查 '引号' 和 $(exit 1)")
-            self.create("second-topic", "检查第二项")
+            self.create("second-topic", "能力门禁跳过协议回归", "CI")
         self.action = publish
         result = review.run_review(check="tests", slot="2026-12-14")
         self.assertEqual(result["status"], "published")
@@ -115,8 +117,9 @@ class DirectReviewTest(unittest.TestCase):
         self.codex.assert_called_once()
         self.assertEqual(len(result["proposals"]), 2)
         self.assertEqual(len(json.loads(review.STATE.read_text())["published"]), 2)
-        first = json.loads(self.db.read_text())[0]
-        self.assertIn("$(exit 1)", first["title"])
+        first, second = json.loads(self.db.read_text())
+        self.assertEqual(first["title"], "[测试] 检查 '引号' 和 $(exit 1)")
+        self.assertEqual(second["title"], "[CI] 能力门禁跳过协议回归")
         self.assertIn(f"/blob/{self.sha}/example.py#L1", first["body"])
         self.assertIn("测试与 CI", first["body"])
         self.action = lambda: self.assertEqual(self.prepare(), "duplicate")
@@ -128,6 +131,9 @@ class DirectReviewTest(unittest.TestCase):
             result = review.run_review(check=check)
             self.assertIn(f"Run the `{check}` check", self.prompt)
             self.assertIn("End the turn silently", self.prompt)
+            self.assertIn("--category CATEGORY", self.prompt)
+            for category in review.CATEGORIES:
+                self.assertIn(f"- {category}: ", self.prompt)
             self.assertEqual(result, {"status": "no-proposal", "proposals": [], "thread_id": "thread"})
         self.assertEqual(len(list(self.root.glob("last-run*.json"))), 3)
 
@@ -138,6 +144,28 @@ class DirectReviewTest(unittest.TestCase):
         self.assertIn("DRY RUN", self.prompt)
         self.assertFalse(review.STATE.exists())
         self.assertNotIn("issue create", (self.root / "calls").read_text())
+
+    def test_preflight_rejects_missing_or_invalid_categories_and_prefixed_titles(self):
+        def check():
+            for category in (None, "优化", "自定义", "[CI]", "测试][CI"):
+                with self.subTest(category=category), self.assertRaises(subprocess.CalledProcessError):
+                    self.prepare(category=category)
+            for title in (" [优化] 检查第一项", "【测试】检查第一项", "[CI] 检查第一项"):
+                with self.subTest(title=title), self.assertRaises(subprocess.CalledProcessError):
+                    self.prepare(title=title)
+            self.assertEqual(self.prepare(category="本地验证"), "dry-run")
+        self.action = check
+        result = review.run_review(check="tests", dry_run=True)
+        self.assertEqual(result["proposals"][0]["title"], "[本地验证] 检查第一项")
+
+    def test_same_title_with_different_category_and_topic_is_not_republished(self):
+        def check():
+            self.create(title="桌面依赖打包检查", category="打包")
+            self.assertEqual(self.prepare("another-topic", "桌面依赖打包检查", "CI"), "duplicate")
+        self.action = check
+        review.run_review(check="tests")
+        self.assertEqual(len(json.loads(self.db.read_text())), 1)
+        self.assertNotEqual(review.title_key("[SDK] 桌面依赖打包检查"), review.title_key("桌面依赖打包检查"))
 
     def test_head_change_and_closed_duplicate(self):
         self.db.write_text(json.dumps([{"title": "[优化] 检查第一项", "body": "", "state": "CLOSED",
@@ -157,7 +185,8 @@ class DirectReviewTest(unittest.TestCase):
         with patch.object(review, "list_issues", return_value=[]), self.assertRaisesRegex(RuntimeError, "reconcile"):
             review.run_review(slot="2026-12-14")
         original = self.db.read_text()
-        for field, value in [("labels", []), ("body", json.loads(original)[0]["body"] + "changed"),
+        for field, value in [("labels", []), ("title", "[CI] 检查第一项"),
+                             ("body", json.loads(original)[0]["body"] + "changed"),
                              ("author", {"login": "different"}), ("state", "CLOSED")]:
             issues = json.loads(original)
             issues[0][field] = value
