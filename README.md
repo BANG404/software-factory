@@ -11,6 +11,10 @@ operate authorized repair tasks with its bundled executor. This mode uses
 GitHub CLI access, a durable review queue, and commit-pinned worktrees. See
 the [automation deployment guide](deploy/automation/README.md).
 
+For pull requests, the [remote review worker](deploy/automation/README.md#remote-pull-request-review)
+uses GitHub CLI for diffs and source without checking out branches. It can publish
+signed, commit-bound decisions for CI.
+
 ## What a review covers
 
 | Check | Evidence |

@@ -18,6 +18,7 @@ class AppServer:
     def __init__(self, process):
         self.process = process
         self.counter = 0
+        self.tool_handler = None
 
     async def send(self, payload):
         self.process.stdin.write(json.dumps(payload).encode() + b"\n")
@@ -27,6 +28,10 @@ class AppServer:
         while line := await self.process.stdout.readline():
             message = json.loads(line)
             if "id" in message and "method" in message:
+                if self.tool_handler and message["method"] == "item/tool/call":
+                    result = await self.tool_handler(message["params"])
+                    await self.send({"id": message["id"], "result": result})
+                    continue
                 await self.send({"id": message["id"], "error": {"code": -32601, "message": "Review client is noninteractive"}})
                 continue
             return message

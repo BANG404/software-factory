@@ -1,0 +1,9 @@
+[Unit]
+Description=Review remote pull requests with Software Factory
+
+[Service]
+Type=oneshot
+UMask=0077
+EnvironmentFile=%h/.config/software-factory/review.env
+EnvironmentFile=%h/.config/software-factory/pr-review.env
+ExecStart=/usr/bin/python3 -B %h/.local/share/software-factory/pr-review/runtime/review/pr_review.py --publish

@@ -160,3 +160,36 @@ manually requeueing a failed request.
 
 The existing GitHub App review service remains available as a separate
 deployment mode for installations that use its approval and publishing flow.
+
+## Remote pull request review
+
+Use the shared IssueRelay App Server, review profile and GitHub CLI account.
+This independent entry point requires Python 3.11+, cryptography with
+Ed25519 support, the executor's Node dependencies and an App Server with
+isolated dynamic tools. It has no Git dependency. The agent runs in an empty,
+ephemeral session with only a revision-bound file and directory reader.
+The host paginates GitHub's PR files endpoint, checks file and hunk totals
+and supplies patches in batches. It reads source through the Contents API
+at the merge base or head. The policy comes from the protected target.
+A changed PR, incomplete input or invalid assessment prevents publication.
+
+Set the existing review environment and a private `pr-review.env` with
+`SOFTWARE_FACTORY_PR_BRANCHES` (comma-separated, defaults to the base branch),
+`SOFTWARE_FACTORY_PR_POLICY` (optional criteria file) and `SOFTWARE_FACTORY_PR_KEY`
+(absolute path to a separate Ed25519 PEM private key). Generate it once
+with `umask 077; openssl genpkey -algorithm ED25519 -out review.pem`.
+Pin the public key and publisher ID in the protected consumer. The signature
+covers the exact first-line JSON, a newline and the visible comment text,
+encoded as UTF-8 with LF endings. Bind the repository, pull number, branch
+and full head. Require the exact base for channel promotions.
+
+Run `python3 -B runtime/review/pr_review.py --pr NUMBER` for a private preview.
+Add `--publish` for a signed comment. Omit the number to discover all ready
+same-repository PRs. Use the service and timer templates when no PR webhook
+is available. Point the host's `pr-review` symlink at the installed release.
+The timer waits a minute after exit. A lock serializes scans. Completed
+batches and receipts live under `SOFTWARE_FACTORY_REVIEW_STATE/pull-requests`.
+Alpha reuses a receipt for the same head after unrelated base advances.
+A push starts a new review. Failures back off independently. After an uncertain
+write, verify the remote comments and remove the corresponding `posting`
+file only if the request was never accepted. Disable the timer to stop intake.
