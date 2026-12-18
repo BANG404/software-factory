@@ -177,6 +177,14 @@ The recovery limit is 1 MiB and 100,000 lines per revision. Binary input,
 unsupported files, mismatched totals and oversized patches still fail closed.
 The protected target supplies the policy. No checkout or Git client is needed.
 A changed PR, incomplete input or invalid assessment prevents publication.
+For a misplaced citation, the reviewer can recheck the source once in
+the same isolated thread. Only the line number can change. The worker
+validates the file, side and exact changed lines again before caching.
+If the reviewer reports insufficient evidence for a large multi-file batch
+(over 100,000 bytes) without any findings or resolutions, the worker can
+split it by file. Both parts must pass review and reach final synthesis.
+The split is recorded by input digest. Partial findings and individual
+incremental reconciliations never qualify for this recovery.
 
 Set the existing review environment and a private `pr-review.env` with
 `SOFTWARE_FACTORY_PR_BRANCHES` (comma-separated, defaults to the base branch),

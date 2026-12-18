@@ -9,12 +9,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import time
 from urllib.parse import quote
 
 import pr_ci
 from pr_agent import assess
+from pr_patch import changed_lines
 from pr_baseline import MARKER, digest, previous_review, signed
 from pr_queue import dispatch
 import review
@@ -78,23 +78,6 @@ def source(path, sha):
     if data["type"] != "file" or data["encoding"] != "base64":
         raise ValueError("Expected text source")
     return review.CREDENTIAL.sub("[redacted]", base64.b64decode(data["content"]).decode())
-
-
-def changed_lines(patch):
-    old = new = None
-    for row in patch.split("\n"):
-        match = re.match(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@", row)
-        if match:
-            old, new = map(int, match.groups())
-        elif row.startswith("-"):
-            yield "base", old
-            old += 1
-        elif row.startswith("+"):
-            yield "head", new
-            new += 1
-        elif row.startswith(" "):
-            old += 1
-            new += 1
 
 
 def patch_counts(patch):
@@ -276,17 +259,29 @@ def review_pull(target, directory):
     patches = {row["path"]: row["patch"] for row in all_rows}
     reports, findings = [], []
     current(target)
-    for index, batch in enumerate(batches):
+    index = 0
+    while index < len(batches):
+        batch = batches[index]
         payload = {**common, "changes": batch}
         if previous and len(batches) == 1:
             payload["previous"] = previous
         cache = directory / f"{digest(payload)}.json"
         print(f"PR #{pr['number']} {target['head']} from {start} batch {index + 1}/{len(batches)}"
               + (" cached" if cache.exists() else ""), flush=True)
-        cached = cache.exists()
-        if cached:
+        # Only an explicit insufficient-evidence response without findings
+        # may subdivide a large batch. Never discard a partial finding or
+        # split an incremental reconciliation into independent decisions.
+        split = cache.with_suffix(".split")
+        can_split = ("previous" not in payload and len(batch) > 1
+                     and len(json.dumps(batch, ensure_ascii=False).encode()) > 100000)
+        if cache.exists():
             result = json.loads(cache.read_text())
             validate(result, batch)
+        elif can_split and split.exists():
+            # Derive both parts from the verified rows, never from stored input.
+            middle = len(batch) // 2
+            batches[index:index + 1] = [batch[:middle], batch[middle:]]
+            continue
         else:
             if index:
                 current(target)
@@ -298,12 +293,18 @@ def review_pull(target, directory):
                 path = (first["previous"] if side == "base" else None) or first["path"]
                 payload["context"] = {"path": path, "revision": side, "text": read(path, side, max(1, line - 50))}
             result = asyncio.run(assess(payload, read))
+            if (can_split and result.get("complete") is False and result.get("findings") == []
+                    and not result.get("resolved")):
+                current(target)
+                review.save(split, {"parts": 2})
+                continue
             validate(result, batch)
             if not result.get("summary"):
                 raise ValueError("Missing batch summary")
             if "previous" in payload:
                 carry_forward(previous, result, patches)
             review.save(cache, result)
+        index += 1
         findings.extend(result["findings"])
         # Old, completed batches predate summaries. Keep their findings and make
         # the original patch of every file available to the final reviewer.
