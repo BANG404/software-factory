@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import base64
+import difflib
 import fcntl
 import hashlib
 import json
@@ -62,12 +63,16 @@ def current(target):
     return pr
 
 
-def source(path, sha):
+def contents(path, sha):
     if path != "." and (any(p in ("", ".", "..") for p in path.split("/")) or "\\" in path
                         or not path.isprintable()):
         raise ValueError("Invalid source path")
     name = "" if path == "." else "/" + quote(path, safe="/")
-    data = api(f"contents{name}?ref={sha}")
+    return api(f"contents{name}?ref={sha}")
+
+
+def source(path, sha):
+    data = contents(path, sha)
     if isinstance(data, list):
         return "\n".join(row["name"] for row in data)
     if data["type"] != "file" or data["encoding"] != "base64":
@@ -92,23 +97,67 @@ def changed_lines(patch):
             new += 1
 
 
-def changes(pr):
+def patch_counts(patch):
+    counts = {"head": 0, "base": 0}
+    for side, _ in changed_lines(patch):
+        counts[side] += 1
+    return counts
+
+
+def revision_lines(path, sha, expected=None):
+    # Reconstruct from verified bytes, before redaction changes line identity.
+    data = contents(path, sha)
+    if (not isinstance(data, dict) or data.get("type") != "file" or data.get("encoding") != "base64"
+            or data.get("path") != path or not 0 <= data.get("size", -1) <= 1024 * 1024):
+        raise ValueError("Expected bounded revision file")
+    raw = base64.b64decode(data["content"].replace("\n", ""), validate=True)
+    blob = hashlib.sha1(f"blob {len(raw)}\0".encode() + raw, usedforsecurity=False).hexdigest()
+    if (blob != data.get("sha") or (expected and blob != expected)
+            or len(raw) != data["size"] or b"\0" in raw):
+        raise ValueError("Invalid revision file")
+    # Git line numbers are LF-based, including the last unterminated line.
+    text = raw.decode()
+    lines = text.split("\n")
+    if len(lines) > 100001:
+        raise ValueError("Revision file exceeds line budget")
+    return [line + "\n" for line in lines[:-1]] + ([lines[-1]] if lines[-1] else [])
+
+
+def restore_patch(row, base, head):
+    # GitHub can omit an entire text patch even on a complete files page.
+    # Only repair a full review, never trust a mutable branch or a guessed base.
+    status = row["status"]
+    if (status not in {"added", "modified", "removed", "renamed"}
+            or not all(review.SHA.fullmatch(value or "") for value in (base, head, row.get("sha")))):
+        raise ValueError("Missing or truncated GitHub patch")
+    path = row["filename"]
+    old_path = row["previous_filename"] if status == "renamed" else path
+    before = [] if status == "added" else revision_lines(old_path, base, row["sha"] if status == "removed" else None)
+    after = [] if status == "removed" else revision_lines(path, head, row["sha"])
+    lines = difflib.unified_diff(before, after, n=3)
+    next(lines, None)
+    next(lines, None)
+    return "".join(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n"
+                   for line in lines).removesuffix("\n")
+
+
+def changes(pr, merge=None):
     rows = list(pages(f"pulls/{pr['number']}/files"))
     if (not rows or len(rows) != pr["changed_files"] or len({r["filename"] for r in rows}) != len(rows)
             or any(sum(r[k] for r in rows) != pr[k] for k in ("additions", "deletions"))):
         raise ValueError("Incomplete PR file list")
-    yield from split_batches(rows)
+    yield from split_batches(rows, merge, pr["head"]["sha"])
 
 
-def split_batches(rows):
+def split_batches(rows, base=None, head=None):
     batch, size = [], 0
     for row in rows:
         patch = row.get("patch") or ""
-        counts = {"head": 0, "base": 0}
-        for side, _ in changed_lines(patch):
-            counts[side] += 1
-        if counts != {"head": row["additions"], "base": row["deletions"]}:
-            raise ValueError("Missing or truncated GitHub patch")
+        expected = {"head": row["additions"], "base": row["deletions"]}
+        if patch_counts(patch) != expected:
+            patch = restore_patch(row, base, head)
+            if patch_counts(patch) != expected:
+                raise ValueError("Reconstructed patch disagrees with GitHub totals")
         item = {"path": row["filename"], "previous": row.get("previous_filename"),
                 "status": row["status"], "patch": review.CREDENTIAL.sub("[redacted]", patch)}
         if not patch:
@@ -217,7 +266,7 @@ def review_pull(target, directory):
     batches = incremental(previous, target)
     if not batches:
         previous = None
-        batches = list(changes(pr))
+        batches = list(changes(pr, merge))
     start = previous["head"] if previous else merge
     revisions = {"head": target["head"], "base": start, "mergeBase": merge}
     common = {"target": target, "mergeBase": merge, "guidelines": guidelines}
