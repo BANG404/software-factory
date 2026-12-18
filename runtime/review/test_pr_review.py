@@ -408,6 +408,38 @@ class RemoteReviewTest(unittest.TestCase):
             self.assertEqual(worker.main(), 0)
             process.assert_called_once()
 
+    def test_incomplete_large_batch_resumes_both_parts_and_requires_final_review(self):
+        rows = list(worker.changes(PR))[0]
+        rows[0]["patch"] += "x" * 101000
+        rows.append({**rows[0], "path": "client.py", "patch": CHANGE["patch"]})
+        incomplete = {**CLEAN, "complete": False}
+        found = {**CLEAN, "findings": [FINDING]}
+        with patch.object(worker, "changes", return_value=[rows]), \
+                patch.object(worker, "assess", side_effect=[incomplete, found, incomplete, CLEAN, CLEAN]) as model:
+            with self.assertRaisesRegex(ValueError, "Incomplete"):
+                worker.main()
+            self.assertFalse(self.posts)
+            self.assertEqual(worker.main(), 0)
+        calls = [call.args[0] for call in model.await_args_list]
+        self.assertEqual([payload["changes"] for payload in calls[:-1]], [rows, rows[:1], rows[1:], rows[1:]])
+        self.assertEqual([p for group in calls[-1]["batches"] for p in group["paths"]],
+                         [row["path"] for row in rows])
+        self.assertIn(FINDING["description"], self.posts[0]["body"])
+        self.assertIn('"blocked":true', self.posts[0]["body"])
+
+    def test_incomplete_findings_never_trigger_a_clean_subdivision(self):
+        rows = list(worker.changes(PR))[0]
+        rows[0]["patch"] += "x" * 101000
+        rows.append({**rows[0], "path": "client.py"})
+        result = {**CLEAN, "complete": False, "findings": [FINDING]}
+        with patch.object(worker, "changes", return_value=[rows]), \
+                patch.object(worker, "assess", return_value=result) as model:
+            with self.assertRaisesRegex(ValueError, "Incomplete"):
+                worker.main()
+            self.assertEqual(model.await_count, 1)
+        self.assertFalse(list(self.root.rglob("*.split")))
+        self.assertFalse(self.posts)
+
     def test_cross_batch_review_preserves_batch_findings(self):
         rows = list(worker.changes(PR))[0]
         second = [{**rows[0], "path": "client.py"}]
@@ -432,6 +464,65 @@ class RemoteReviewTest(unittest.TestCase):
 
 
 class IsolatedTurnTest(unittest.IsolatedAsyncioTestCase):
+    async def test_correction_can_only_replace_bad_lines_on_the_same_side(self):
+        result = {**CLEAN, "findings": [FINDING, {**FINDING, "line": 3}],
+                  "resolved": [{"path": FINDING["path"], "index": 2, "side": "base", "line": 6,
+                                "reason": "Accepts both versions"}]}
+        patches = {FINDING["path"]: "@@ -4,3 +1,5 @@\n context\n-removed\n+first\n+second\n same\n+last"}
+        with patch.object(pr_agent, "run_turn", return_value={"complete": True, "lines": [5, 5]}) as correct:
+            result["findings"][1]["line"] = 4
+            await pr_agent.verify_references(None, "thread", {}, result, patches)
+        self.assertEqual(correct.await_count, 1)
+        self.assertEqual(correct.await_args.args[1:4], ("thread", {}, pr_agent.COORDINATES))
+        self.assertIn('"allowed": "2-3,5"', correct.await_args.args[-1])
+        self.assertNotIn(FINDING["description"], correct.await_args.args[-1])
+        self.assertEqual(result["findings"], [FINDING, {**FINDING, "line": 5}])
+        self.assertEqual(result["resolved"][0]["line"], 5)
+
+    async def test_unconfirmed_or_invalid_citation_does_not_erase_a_finding(self):
+        patches = {FINDING["path"]: CHANGE["patch"]}
+        for answer in [{"complete": False, "lines": [2]}, {"complete": True, "lines": []},
+                       {"complete": True, "lines": [True]}, {"complete": True, "lines": [99]}]:
+            result = {**CLEAN, "findings": [{**FINDING, "line": 1}]}
+            with patch.object(pr_agent, "run_turn", return_value=answer) as correct:
+                with self.assertRaises(ValueError):
+                    await pr_agent.verify_references(None, "thread", {}, result, patches)
+                self.assertEqual(correct.await_count, 1)
+            self.assertEqual(len(result["findings"]), 1)
+        with patch.object(pr_agent, "run_turn") as correct:
+            with self.assertRaises(ValueError):
+                await pr_agent.verify_references(None, "thread", {}, {**CLEAN, "findings": [FINDING]}, {})
+            correct.assert_not_called()
+
+    async def test_one_scoped_followup_uses_the_original_thread_and_immutable_assessment(self):
+        client = AsyncMock()
+        client.request.side_effect = [
+            {"thread": {"id": "t", "ephemeral": True}, "sandbox": {"type": "readOnly"}},
+            {"turn": {"id": "a"}}, {"turn": {"id": "b"}},
+        ]
+        events = []
+        for turn, value in [("a", {**CLEAN, "findings": [{**FINDING, "line": 8}]}),
+                            ("b", {"complete": True, "lines": [2]})]:
+            common = {"threadId": "t", "turnId": turn}
+            events.extend([
+                {"method": "item/completed", "params": {**common, "item": {"type": "agentMessage",
+                                                                           "text": json.dumps(value)}}},
+                {"method": "turn/completed", "params": {**common, "turn": {"id": turn, "status": "completed"}}},
+            ])
+        client.receive.side_effect = events
+
+        @asynccontextmanager
+        async def connect(*_):
+            yield client
+
+        changes = [{"path": FINDING["path"], "patch": CHANGE["patch"]}]
+        with patch.object(pr_agent, "connect", connect), patch.object(review, "shared_socket", return_value="/sock"):
+            result = await pr_agent.assess({"changes": changes}, lambda **kwargs: "source")
+        turns = [call.args[1] for call in client.request.await_args_list if call.args[0] == "turn/start"]
+        self.assertEqual([t["threadId"] for t in turns], ["t", "t"])
+        self.assertEqual([t["outputSchema"] for t in turns], [pr_agent.OUTPUT, pr_agent.COORDINATES])
+        self.assertEqual(worker.validate(result, changes), [FINDING])
+
     async def test_only_revision_bound_reader_is_available(self):
         client = AsyncMock()
         client.request.side_effect = [{"thread": {"id": "t", "ephemeral": True}, "sandbox": {"type": "readOnly"}},
