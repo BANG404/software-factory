@@ -39,6 +39,11 @@ def pages(path):
 
 
 def identity(pr):
+    # Dependabot PRs are managed by repository administrators, including
+    # existing retries and explicit --pr requests. Branch names are untrusted.
+    author = pr.get("user") or {}
+    if author.get("id") == 49699333 or author.get("login") == "dependabot[bot]":
+        return None
     base, head = pr["base"], pr["head"]
     if (pr["state"] != "open" or pr["draft"] is not False or pr.get("mergeable") is False
             or base["ref"] not in CHANNELS or not all(

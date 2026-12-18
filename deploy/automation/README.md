@@ -185,7 +185,9 @@ and full head. Require the exact base for channel promotions.
 
 Run `python3 -B runtime/review/pr_review.py --pr NUMBER` for a private preview.
 Add `--publish` for a signed comment. Omit the number to discover all ready
-same-repository PRs. Use the service and timer templates when no PR webhook
+same-repository PRs. Dependabot-authored PRs are reserved for administrators.
+Automatic discovery, retries and explicit reviews exclude them. Keep existing
+comments as history. The worker never merges PRs. Use the service and timer templates when no PR webhook
 is available. Point the host's `pr-review` symlink at the installed release.
 The timer waits a minute after exit. During busy scans the scheduler discovers
 new PRs every minute. Each eligible PR starts its own worker immediately.

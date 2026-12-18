@@ -207,6 +207,20 @@ class RemoteReviewTest(unittest.TestCase):
         self.assertEqual(self.posts[0]["body"].count(FINDING["description"]), 1)
         self.assertIn('"blocked":true', self.posts[0]["body"])
 
+    def test_dependabot_is_admin_managed_even_for_retries_and_explicit_reviews(self):
+        bot = {"id": 49699333, "login": "dependabot[bot]", "type": "Bot"}
+        self.pr = {**PR, "user": bot}
+        with patch.object(worker, "process") as run:
+            with self.assertRaisesRegex(ValueError, "Ineligible"):
+                worker.main()
+            with patch.object(sys, "argv", ["pr_review.py", "--publish"]), \
+                    patch.object(worker, "pages", return_value=[self.pr]):
+                self.assertEqual(worker.main(), 0)
+            run.assert_not_called()
+        self.assertIsNotNone(worker.identity({**PR, "head": {**PR["head"], "ref": "dependabot/example"}}))
+        with self.assertRaisesRegex(RuntimeError, "PR changed"):
+            worker.current(worker.identity(PR))
+
     def test_automatic_scan_and_explicit_review_share_a_pr_lock(self):
         target = worker.identity(PR)
         self.assertIsNotNone(target)
