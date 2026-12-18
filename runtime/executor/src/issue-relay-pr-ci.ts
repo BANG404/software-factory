@@ -9,7 +9,8 @@ type Run = {
   status: string; conclusion: string | null;
   pull_requests: { number: number; base: { ref: string } }[];
 };
-type ActionJob = { name: string; status: string; conclusion: string | null };
+type ActionJob = { name: string; status: string; conclusion: string | null;
+  steps?: { name: string; conclusion: string | null }[] };
 
 async function inspect(config: Config, api: Api, pull: GitHubPull, previous?: GitHubPrCi): Promise<GitHubPrCi> {
   const { workflow, requiredJob } = config.githubPrCi!;
@@ -37,6 +38,11 @@ async function inspect(config: Config, api: Api, pull: GitHubPull, previous?: Gi
   const jobs = await pages<ActionJob>(async <T>(path: string) => (await api<{ jobs: T }>(path)).jobs,
     `${endpoint}/${run.id}/attempts/${run.run_attempt}/jobs`);
   const checks = jobs.filter(job => job.name === requiredJob);
+  if (checks.length === 0 && config.baseBranch === 'alpha' && requiredJob === 'Verified source'
+    && jobs.some(job => job.name === 'Check Software Factory receipt' && job.conclusion === 'success'
+      && job.steps?.some(step => step.name === 'Defer Alpha verification until review publication' && step.conclusion === 'success'))) {
+    return { ...source, status: 'waiting' };
+  }
   const check = checks.length === 1 ? checks[0] : undefined;
   const passed = check?.status === 'completed' && check.conclusion === 'success';
   return { ...source, status: passed ? 'passed' : 'failed', conclusion: check?.conclusion ?? 'required_job_missing_or_ambiguous' };

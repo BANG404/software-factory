@@ -12,6 +12,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 import pr_agent
+import pr_ci
 import pr_review as worker
 import review
 
@@ -71,6 +72,110 @@ class RemoteReviewTest(unittest.TestCase):
                            f"compare/{BASE}...{HEAD}?per_page=1": {"merge_base_commit": {"sha": MERGE}},
                            "issues/7/comments?per_page=100&page=1": self.posts,
                            "user": {"login": "reviewer"}}[path])
+
+    def ci_fixture(self):
+        self.enterContext(patch.dict(os.environ, SOFTWARE_FACTORY_PR_CI="ci.yml"))
+        self.pr = {**PR, "head": {**PR["head"], "ref": "codex/example"}}
+        self.run_ci = {"id": 501, "event": "pull_request", "path": ".github/workflows/ci.yml",
+                       "head_sha": HEAD, "head_branch": "codex/example", "run_number": 12, "run_attempt": 1,
+                       "pull_requests": [self.pr], "head_repository": PR["head"]["repo"],
+                       "repository": PR["base"]["repo"], "status": "completed", "conclusion": "success"}
+        self.jobs = [{"run_id": 501, "run_attempt": 1, "head_sha": HEAD, "name": pr_ci.PROBE,
+                      "status": "completed", "conclusion": "success",
+                      "steps": [{"name": pr_ci.DEFER, "status": "completed", "conclusion": "success"}]}]
+        self.reruns = []
+        self.runs = [self.run_ci]
+        self.gh.side_effect = self.ci_api
+
+    def ci_api(self, *args):
+        path = args[5].removeprefix("repos/example/project/")
+        if path.startswith("actions/workflows/ci.yml/runs?"):
+            self.assertIn("branch=codex%2Fexample", path)
+            return json.dumps({"workflow_runs": self.runs})
+        if path == "actions/runs/501/attempts/1/jobs?per_page=100":
+            return json.dumps({"jobs": self.jobs, "total_count": len(self.jobs)})
+        if path == "actions/runs/501/rerun":
+            self.assertEqual(args[4], "POST")
+            self.reruns.append(path)
+            return "{}"
+        return self.github(*args)
+
+    def test_published_review_resumes_only_its_deferred_run_once(self):
+        self.ci_fixture()
+        self.run_ci["status"] = "in_progress"
+        with patch.object(worker, "assess", return_value=CLEAN) as model:
+            worker.main()
+            self.assertTrue(worker.eligible(worker.identity(self.pr)))
+            self.assertFalse(self.reruns)
+            self.run_ci["status"] = "completed"
+            with patch.object(sys, "argv", ["pr_review.py", "--publish"]), \
+                    patch.object(worker, "pages", return_value=[self.pr]):
+                self.assertEqual(worker.main(), 0)
+                self.assertEqual(worker.main(), 0)
+            self.assertEqual(model.await_count, 1)
+        self.assertEqual(len(self.posts), 1)
+        self.assertEqual(len(self.reruns), 1)
+        self.assertFalse(worker.eligible(worker.identity(self.pr)))
+
+    def test_ci_does_not_retry_a_real_failure_or_superseded_run(self):
+        self.ci_fixture()
+        with patch.object(worker, "assess", return_value=CLEAN):
+            self.run_ci["status"] = "in_progress"
+            worker.main()
+        self.run_ci["status"] = "completed"
+        path = next(self.root.rglob(pr_ci.TRIGGER))
+        for variation in ({"conclusion": "failure"}, {"conclusion": "cancelled"}):
+            review.save(path, {"comment": 3})
+            self.runs = [self.run_ci, {**self.run_ci, **variation, "id": 502, "run_number": 13}]
+            worker.main()
+        for variation in ({"head_sha": NEXT}, {"event": "push"}, {"head_repository": None},
+                          {"pull_requests": []}, {"head_branch": "other"}, {"path": "other"}):
+            review.save(path, {"comment": 3})
+            self.runs = [{**self.run_ci, **variation}]
+            worker.main()
+        self.runs = [self.run_ci]
+        job = self.jobs[0]
+        for variation in ({"run_id": 502}, {"head_sha": NEXT}, {"run_attempt": 2}, {"steps": []},
+                          {"name": "Verified source"}, {"conclusion": "skipped"}):
+            review.save(path, {"comment": 3})
+            self.jobs = [{**job, **variation}]
+            worker.main()
+        self.assertFalse(self.reruns)
+
+    def test_blocked_review_replays_gate_but_ambiguous_rerun_is_not_repeated(self):
+        self.ci_fixture()
+        def disconnect(*args):
+            response = self.ci_api(*args)
+            if self.reruns:
+                raise RuntimeError("lost response")
+            return response
+        self.gh.side_effect = disconnect
+        with patch.object(worker, "assess", return_value={**CLEAN, "findings": [FINDING]}) as model:
+            with self.assertRaisesRegex(RuntimeError, "lost response"):
+                worker.main()
+            self.gh.side_effect = self.ci_api
+            with self.assertRaisesRegex(RuntimeError, "Unconfirmed CI"):
+                worker.main()
+            self.run_ci["run_attempt"] = 2
+            worker.main()
+            self.assertEqual(model.await_count, 1)
+        self.assertEqual(len(self.reruns), 1)
+        self.assertIn('"blocked":true', self.posts[0]["body"])
+
+    def test_delivery_rechecks_live_comment_and_head(self):
+        self.ci_fixture()
+        self.run_ci["status"] = "queued"
+        with patch.object(worker, "assess", return_value=CLEAN):
+            worker.main()
+        self.run_ci["status"] = "completed"
+        self.posts[0]["body"] += "modified"
+        with self.assertRaisesRegex(ValueError, "receipt changed"):
+            worker.main()
+        self.posts[0]["body"] = self.posts[0]["body"][:-8]
+        with patch.object(worker, "current", side_effect=[self.pr, RuntimeError("PR changed")]):
+            with self.assertRaisesRegex(RuntimeError, "PR changed"):
+                worker.main()
+        self.assertFalse(self.reruns)
 
     def test_remote_only_review_signs_once_and_recovers_lost_receipt(self):
         async def assess(payload, read):

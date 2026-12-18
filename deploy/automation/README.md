@@ -195,6 +195,18 @@ There is no concurrency ceiling or host resource check. Batches within a PR
 run in order. A per-PR lock protects batch caches and publication
 across manual and scheduled reviews.
 
+For consumers using the Alpha receipt probe, set `SOFTWARE_FACTORY_PR_CI=ci.yml`
+and grant the publisher Actions read and rerun access. After confirming a signed
+comment, the worker durably queues a CI notification. It rechecks the PR, head,
+publisher and latest PR run before requesting a rerun. Only a successful
+**Check Software Factory receipt** job with the **Defer Alpha verification
+until review publication** step and no **Verified source** job qualifies.
+Both blocked and clean decisions trigger independent verification. Other checks
+and failures stay untouched. When the probe is still active the next scan
+reconciles delivery without another model call. An uncertain POST retains
+`ci-trigger.json` with the run ID and attempt. Check the latest attempt before
+manual recovery. A newer attempt clears the reservation.
+
 Completed batches and receipts live under
 `SOFTWARE_FACTORY_REVIEW_STATE/pull-requests`. Multi-batch reviews require a
 final pass over every report, including clean batches. The reviewer can read

@@ -26,7 +26,7 @@ test('PR CI tracks startup failures, verifies the required job for the latest at
     status: 'completed', conclusion: 'success', pull_requests: [pull] };
   let runs = [{ ...run, id: 12, event: 'workflow_dispatch' }, { ...run, id: 13, pull_requests: [{ ...pull, number: 18 }] },
     { ...run, id: 14, path: 'BuildFailed', conclusion: 'startup_failure' }];
-  let jobs = [{ name: 'Verified source', status: 'completed', conclusion: 'skipped' }];
+  let jobs: { name: string; status: string; conclusion: string; steps?: { name: string; conclusion: string }[] }[] = [{ name: 'Verified source', status: 'completed', conclusion: 'skipped' }];
   const requests: string[] = [];
   const api: Api = async (endpoint, method = 'GET'): Promise<any> => {
     assert.equal(method, 'GET');
@@ -51,7 +51,14 @@ test('PR CI tracks startup failures, verifies the required job for the latest at
   await scan();
   assert.equal(job.prCi?.status, 'running');
 
+  const gate = jobs[0];
+  jobs = [{ name: 'Check Software Factory receipt', status: 'completed', conclusion: 'success',
+    steps: [{ name: 'Defer Alpha verification until review publication', conclusion: 'success' }] }];
   runs = [run];
+  await scan();
+  assert.equal(job.prCi?.status, 'waiting');
+  assert.equal(job.prCi?.runId, 11);
+  jobs = [gate];
   await scan();
   assert.equal(job.prCi?.status, 'failed');
   assert.equal(job.prCi?.conclusion, 'skipped');

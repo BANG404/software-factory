@@ -9,7 +9,6 @@ def dispatch(discover, run):
     """One worker per PR. Re-scan for arrivals while long reviews are active."""
     completed = Queue()
     active = {}
-    attempted = set()
     failures = set()
 
     def execute(target):
@@ -35,13 +34,13 @@ def dispatch(discover, run):
                     delay = 60
                     for target in candidates:
                         number = target["pull"]
-                        key = (number, target["branch"], target["base"], target["head"])
-                        if number in active or key in attempted:
+                        # Discovery already filters receipts and retry deadlines.
+                        # Revisit deferred deliveries even while other PRs run.
+                        if number in active:
                             continue
                         worker = Thread(target=execute, args=(target,), name=f"pr-{number}")
                         worker.start()
                         active[number] = worker
-                        attempted.add(key)
                 next_scan = monotonic() + delay
             if not active:
                 return int(bool(failures))

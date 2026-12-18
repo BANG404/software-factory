@@ -12,6 +12,7 @@ import re
 import time
 from urllib.parse import quote
 
+import pr_ci
 from pr_agent import assess
 from pr_baseline import MARKER, digest, previous_review, signed
 from pr_queue import dispatch
@@ -347,6 +348,7 @@ def process(target, directory, publish):
     record = {**published, "blocked": blocked, "url": previous["html_url"]}
     if context:
         record.update(context=context, body=body)
+    pr_ci.enqueue(directory, target, previous)
     review.save(receipt, record)
     pending.unlink(missing_ok=True)
     print(previous["html_url"], "blocked" if blocked else "clean", flush=True)
@@ -361,7 +363,8 @@ def review_directory(target):
 def eligible(target):
     directory = review_directory(target)
     retry = directory / "retry.json"
-    return not (directory / "receipt.json").exists() and (
+    delivery = (directory / pr_ci.TRIGGER).exists() and os.getenv("SOFTWARE_FACTORY_PR_CI") == "ci.yml"
+    return (delivery or not (directory / "receipt.json").exists()) and (
         not retry.exists() or json.loads(retry.read_text())["after"] <= time.time())
 
 
@@ -381,6 +384,8 @@ def run_pull(target, publish, explicit=False):
             return
         try:
             process(target, directory, publish)
+            if publish:
+                pr_ci.deliver(directory, target, api, current)
             retry.unlink(missing_ok=True)
         except Exception:
             if not explicit:
