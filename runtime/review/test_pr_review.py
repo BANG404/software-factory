@@ -1,4 +1,5 @@
 import base64
+import hashlib
 from contextlib import asynccontextmanager
 import json
 import os
@@ -214,6 +215,72 @@ class RemoteReviewTest(unittest.TestCase):
             self.assertEqual(worker.main(), 0)
             self.assertEqual(model.await_count, 1)
         self.assertEqual(len(self.posts), 1)
+
+    @staticmethod
+    def blob(path, text):
+        data = text.encode()
+        sha = hashlib.sha1(f"blob {len(data)}\0".encode() + data, usedforsecurity=False).hexdigest()
+        return {"path": path, "sha": sha, "size": len(data), "type": "file", "encoding": "base64",
+                "content": base64.encodebytes(data).decode()}
+
+    def test_omitted_patch_is_reviewed_at_the_merge_base_and_head(self):
+        path = CHANGE["filename"]
+        before = self.blob(path, "same\nbefore")
+        after = self.blob(path, "same\nafter")
+        self.files = [{**CHANGE, "patch": None, "sha": after["sha"]}]
+        original = worker.contents
+        calls = []
+
+        def contents(name, revision):
+            if name != path:
+                return original(name, revision)
+            calls.append(revision)
+            return {MERGE: before, HEAD: after}[revision]
+
+        with patch.object(worker, "contents", side_effect=contents), \
+                patch.object(worker, "assess", return_value={**CLEAN, "findings": [FINDING]}) as model:
+            self.assertEqual(worker.main(), 0)
+        self.assertEqual(calls[:2], [MERGE, HEAD])
+        recovered = model.call_args.args[0]["changes"][0]["patch"]
+        self.assertIn("+after", recovered)
+        self.assertEqual(list(worker.changed_lines(recovered)), [("base", 2), ("head", 2)])
+        self.assertIn('"blocked":true', self.posts[0]["body"])
+
+    def test_repairs_added_removed_and_renamed_utf8_text_before_redaction(self):
+        new = self.blob("new.txt", "例\r\nsk-" + "z" * 20 + "\n")
+        old = self.blob("old.txt", "例\r\nbefore\n")
+        files = {("old.txt", MERGE): old, ("new.txt", HEAD): new}
+        rows = [
+            {"filename": "new.txt", "status": "added", "sha": new["sha"], "additions": 2, "deletions": 0},
+            {"filename": "old.txt", "status": "removed", "sha": old["sha"], "additions": 0, "deletions": 2},
+            {"filename": "new.txt", "previous_filename": "old.txt", "status": "renamed",
+             "sha": new["sha"], "patch": "@@ -2 +2 @@\n-before", "additions": 1, "deletions": 1},
+        ]
+        with patch.object(worker, "contents", side_effect=lambda path, sha: files[(path, sha)]):
+            batch, = worker.split_batches(rows, MERGE, HEAD)
+        self.assertIn("+[redacted]", batch[0]["patch"])
+        self.assertIn("-before", batch[1]["patch"])
+        self.assertEqual(list(worker.changed_lines(batch[2]["patch"])), [("base", 2), ("head", 2)])
+        self.assertNotIn("z" * 20, json.dumps(batch))
+
+    def test_recovery_rejects_wrong_bytes_metadata_or_diff_totals(self):
+        path = CHANGE["filename"]
+        row = self.blob(path, "actual\n")
+        change = {**CHANGE, "patch": "", "sha": row["sha"], "status": "added", "deletions": 0}
+        for invalid in ({"path": "other"}, {"sha": BASE}, {"size": 1}, {"encoding": "none"},
+                        {"content": "!!!!"}, {"size": 2**22}, {"type": "symlink"}):
+            with patch.object(worker, "contents", return_value={**row, **invalid}), self.assertRaises(ValueError):
+                list(worker.split_batches([change], MERGE, HEAD))
+        with patch.object(worker, "contents", return_value=row):
+            for invalid in ({"sha": MERGE}, {"additions": 5}):
+                with self.assertRaises(ValueError):
+                    list(worker.split_batches([{**change, **invalid}], MERGE, HEAD))
+        binary = self.blob(path, "bad\0data")
+        with patch.object(worker, "contents", return_value=binary), self.assertRaises(ValueError):
+            list(worker.split_batches([{**change, "sha": binary["sha"]}], MERGE, HEAD))
+        with patch.object(worker, "contents") as read, self.assertRaises(ValueError):
+            list(worker.split_batches([change]))
+        read.assert_not_called()
 
     def test_no_comment_on_moved_head_or_missing_evidence(self):
         with patch.object(worker, "assess", return_value=CLEAN) as model:

@@ -169,8 +169,13 @@ Ed25519 support, the executor's Node dependencies and an App Server with
 isolated dynamic tools. It has no Git dependency. The agent runs in an empty,
 ephemeral session with only a revision-bound file and directory reader.
 The host paginates GitHub's PR files endpoint, checks file and hunk totals
-and supplies patches in batches. It reads source through the Contents API
-at the merge base or head. The policy comes from the protected target.
+and supplies patches in batches. If GitHub omits or truncates a text patch
+during a full review, the worker reads the affected UTF-8 file at the pinned
+merge base and head through the Contents API. It verifies paths, sizes,
+Git blob IDs and both line totals before reviewing the reconstructed diff.
+The recovery limit is 1 MiB and 100,000 lines per revision. Binary input,
+unsupported files, mismatched totals and oversized patches still fail closed.
+The protected target supplies the policy. No checkout or Git client is needed.
 A changed PR, incomplete input or invalid assessment prevents publication.
 
 Set the existing review environment and a private `pr-review.env` with
