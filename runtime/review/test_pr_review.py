@@ -23,7 +23,10 @@ CHANGE = {"filename": "app/a b.py", "status": "modified", "additions": 1, "delet
 PR = {"number": 7, "state": "open", "draft": False, "changed_files": 1, "additions": 1, "deletions": 1,
       "base": {"sha": BASE, "ref": "alpha", "repo": {"full_name": REPO}},
       "head": {"sha": HEAD, "repo": {"full_name": REPO}}}
-CLEAN = {"complete": True, "findings": []}
+CLEAN = {"complete": True, "findings": [], "summary": "Read and write contracts agree"}
+NEXT = "d" * 40
+FINDING = {"path": CHANGE["filename"], "line": 2, "severity": "P1", "side": "head",
+           "description": "Reader rejects the new payload"}
 
 
 class RemoteReviewTest(unittest.TestCase):
@@ -41,24 +44,30 @@ class RemoteReviewTest(unittest.TestCase):
         self.enterContext(patch.object(sys, "argv", ["pr_review.py", "--pr", "7", "--publish"]))
         self.posts = []
         self.files = [CHANGE]
+        self.pr = PR
+        self.comparison = {"status": "ahead", "merge_base_commit": {"sha": HEAD},
+                           "base_commit": {"sha": HEAD}, "files": [CHANGE]}
         self.gh = self.enterContext(patch.object(review, "gh", side_effect=self.github))
 
     def github(self, *args):
         self.assertEqual(args[:4], ("api", "--hostname", "github.com", "--method"))
         if args[4] == "POST":
             self.assertEqual(args[5:7], ("repos/example/project/issues/7/comments", "-f"))
-            self.posts.append({"id": 3, "body": args[7].removeprefix("body="),
+            self.posts.append({"id": len(self.posts) + 3, "body": args[7].removeprefix("body="),
                                "user": {"login": "reviewer"}, "html_url": "review"})
-            return '{"id":3}'
+            return json.dumps({"id": self.posts[-1]["id"]})
         self.assertEqual(args[4], "GET")
         path = args[5].removeprefix("repos/example/project/")
-        if path == "issues/comments/3":
-            return json.dumps(self.posts[0])
+        if path.startswith("issues/comments/"):
+            return json.dumps(self.posts[int(path.split("/")[-1]) - 3])
         if path.startswith("contents/"):
-            self.assertIn(path, [f"contents/rules.md?ref={BASE}", f"contents/app/a%20b.py?ref={MERGE}",
-                                  f"contents/app/a%20b.py?ref={HEAD}"])
+            self.assertIn(path, [f"contents/rules.md?ref={BASE}", f"contents/client.py?ref={HEAD}",
+                                  f"contents/app/a%20b.py?ref={MERGE}",
+                                  f"contents/app/a%20b.py?ref={HEAD}", f"contents/app/a%20b.py?ref={NEXT}"])
             return json.dumps({"encoding": "base64", "type": "file", "content": "cmVtb3Rl"})
-        return json.dumps({"pulls/7": PR, "pulls/7/files?per_page=100&page=1": self.files,
+        return json.dumps({"pulls/7": self.pr, "pulls/7/files?per_page=100&page=1": self.files,
+                           f"compare/{BASE}...{NEXT}?per_page=1": {"merge_base_commit": {"sha": MERGE}},
+                           f"compare/{HEAD}...{NEXT}?per_page=1": self.comparison,
                            f"compare/{BASE}...{HEAD}?per_page=1": {"merge_base_commit": {"sha": MERGE}},
                            "issues/7/comments?per_page=100&page=1": self.posts,
                            "user": {"login": "reviewer"}}[path])
@@ -82,7 +91,9 @@ class RemoteReviewTest(unittest.TestCase):
         header, text = self.posts[0]["body"].split("\n", 1)
         state, signature = header.removeprefix(worker.MARKER).removesuffix(" -->").split(" ")
         self.key.public_key().verify(base64.b64decode(signature), (state + "\n" + text).encode())
-        self.assertEqual(json.loads(state), {**worker.identity(PR), "blocked": False})
+        receipt = json.loads(next(self.root.rglob("receipt.json")).read_text())
+        self.assertEqual(json.loads(state), {**worker.identity(PR), "blocked": False,
+                                             "context": worker.digest(receipt["context"])})
 
     def test_lost_write_response_reconciled_before_repeating_model_or_post(self):
         def disconnect(*args):
@@ -117,6 +128,108 @@ class RemoteReviewTest(unittest.TestCase):
         for entry in ({"draft": True}, {"state": "closed"}, {"mergeable": False},
                       {"head": {"repo": None}}, {"head": {"repo": {"full_name": "other/fork"}}}):
             self.assertIsNone(worker.identity({**PR, **entry}))
+
+    def baseline(self, result=CLEAN):
+        with patch.object(worker, "assess", return_value=result):
+            self.assertEqual(worker.main(), 0)
+        self.pr = {**PR, "head": {**PR["head"], "sha": NEXT}}
+        self.gh.reset_mock()
+
+    def test_incremental_reads_only_compare_and_carries_unresolved_findings(self):
+        self.baseline({**CLEAN, "findings": [FINDING]})
+        self.files = []  # A full re-review would fail.
+
+        async def assess(payload, read):
+            self.assertEqual(payload["diffBase"], HEAD)
+            self.assertEqual(payload["mergeBase"], MERGE)
+            self.assertEqual(payload["previous"]["findings"][0]["line"], 2)
+            self.assertEqual(read(CHANGE["filename"], "base", 1), "1: remote")
+            return {**CLEAN, "resolved": []}
+
+        with patch.object(worker, "assess", side_effect=assess):
+            self.assertEqual(worker.main(), 0)
+        self.assertIn(FINDING["description"], self.posts[1]["body"])
+        self.assertIn('"blocked":true', self.posts[1]["body"])
+        self.assertFalse(any("/files?" in call.args[5] for call in self.gh.call_args_list))
+
+    def test_incremental_resolution_must_cite_a_real_fix_line(self):
+        self.baseline({**CLEAN, "findings": [FINDING]})
+        fix = {"index": 0, "side": "head", "line": 4, "path": CHANGE["filename"],
+               "reason": "Reader accepts both versions"}
+        with patch.object(worker, "assess", return_value={**CLEAN, "resolved": [fix]}):
+            with self.assertRaisesRegex(ValueError, "Unsubstantiated"):
+                worker.main()
+            self.assertEqual(len(self.posts), 1)
+            fix["line"] = 2
+            self.assertEqual(worker.main(), 0)
+        self.assertIn('"blocked":false', self.posts[1]["body"])
+
+    def test_force_push_and_tampered_or_stale_context_require_full_review(self):
+        self.baseline()
+        receipt = next(self.root.rglob("receipt.json"))
+        old = json.loads(receipt.read_text())
+        directory = receipt.parent.parent / NEXT
+        self.assertIsNone(worker.previous_review(directory, worker.identity(self.pr), HEAD, worker.digest("remote")))
+        self.assertIsNone(worker.previous_review(directory, worker.identity(self.pr), MERGE, worker.digest("changed")))
+        old["context"]["summary"] = "tampered"
+        receipt.write_text(json.dumps(old))
+        with patch.object(worker, "assess", return_value=CLEAN) as model:
+            self.assertEqual(worker.main(), 0)
+            self.assertNotIn("previous", model.call_args.args[0])
+        for change in ({"status": "diverged"}, {"merge_base_commit": {"sha": MERGE}},
+                       {"files": [CHANGE] * 300}, {"files": [{**CHANGE, "patch": ""}]}):
+            with patch.object(worker, "api", return_value={**self.comparison, **change}):
+                self.assertIsNone(worker.incremental({"head": HEAD}, worker.identity(self.pr)))
+
+    def test_cross_batch_failure_resumes_from_both_clean_reports_and_blocks_on_new_issue(self):
+        rows = list(worker.changes(PR))[0]
+        second = [{**rows[0], "path": "client.py"}]
+        calls = []
+
+        async def assess(payload, read, patches=None):
+            calls.append(payload)
+            if patches is None:
+                return CLEAN
+            self.assertEqual(set(patches), {CHANGE["filename"], "client.py"})
+            self.assertEqual(len(payload["batches"]), 2)
+            self.assertTrue(all(report["summary"] for report in payload["batches"]))
+            if len(calls) == 3:
+                return {**CLEAN, "complete": False}
+            return {**CLEAN, "findings": [FINDING, FINDING]}
+
+        with patch.object(worker, "changes", return_value=[rows, second]), \
+                patch.object(worker, "assess", side_effect=assess):
+            with self.assertRaisesRegex(ValueError, "Incomplete"):
+                worker.main()
+            self.assertFalse(self.posts)
+            self.assertEqual(worker.main(), 0)
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(self.posts[0]["body"].count(FINDING["description"]), 1)
+        self.assertIn('"blocked":true', self.posts[0]["body"])
+
+    def test_automatic_scan_and_explicit_review_share_a_pr_lock(self):
+        target = worker.identity(PR)
+        self.assertIsNotNone(target)
+
+        with patch.object(sys, "argv", ["pr_review.py", "--publish"]), \
+                patch.object(worker, "pages", return_value=[PR, PR]), \
+                patch.object(worker, "process") as process:
+            def check_lock(*args):
+                with patch.object(sys, "argv", ["pr_review.py", "--pr", "7"]):
+                    with self.assertRaisesRegex(RuntimeError, "already under review"):
+                        worker.main()
+            process.side_effect = check_lock
+            self.assertEqual(worker.main(), 0)
+            process.assert_called_once()
+
+    def test_cross_batch_review_preserves_batch_findings(self):
+        rows = list(worker.changes(PR))[0]
+        second = [{**rows[0], "path": "client.py"}]
+        with patch.object(worker, "changes", return_value=[rows, second]), \
+                patch.object(worker, "assess", side_effect=[{**CLEAN, "findings": [FINDING]}, CLEAN, CLEAN]):
+            self.assertEqual(worker.main(), 0)
+        self.assertIn('"blocked":true', self.posts[0]["body"])
+        self.assertIn(FINDING["description"], self.posts[0]["body"])
 
     def test_pagination_and_findings_on_changed_lines_only(self):
         rows = [{**CHANGE, "filename": str(i)} for i in range(101)]

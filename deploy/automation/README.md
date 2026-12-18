@@ -187,9 +187,25 @@ Run `python3 -B runtime/review/pr_review.py --pr NUMBER` for a private preview.
 Add `--publish` for a signed comment. Omit the number to discover all ready
 same-repository PRs. Use the service and timer templates when no PR webhook
 is available. Point the host's `pr-review` symlink at the installed release.
-The timer waits a minute after exit. A lock serializes scans. Completed
-batches and receipts live under `SOFTWARE_FACTORY_REVIEW_STATE/pull-requests`.
+The timer waits a minute after exit. During busy scans the scheduler discovers
+new PRs every minute. Each eligible PR starts its own worker immediately.
+There is no concurrency ceiling or host resource check. Batches within a PR
+run in order. A per-PR lock protects batch caches and publication
+across manual and scheduled reviews.
+
+Completed batches and receipts live under
+`SOFTWARE_FACTORY_REVIEW_STATE/pull-requests`. Multi-batch reviews require a
+final pass over every report, including clean batches. The reviewer can read
+any supplied patch and the corresponding remote source. The final pass can
+add findings. A failed pass resumes from the batch cache without publishing.
 Alpha reuses a receipt for the same head after unrelated base advances.
-A push starts a new review. Failures back off independently. After an uncertain
+
+For a new head, the worker verifies the last published signed context and
+compares that commit with the new head through GitHub. An incompatible merge
+base, policy change, rewritten history, missing signed context, truncated
+patch or comparison at the 300-file API limit triggers full PR review.
+An earlier finding remains blocking unless the reviewer identifies a fix
+on a changed line and supplies a reason. Only confirmed publication advances
+the baseline. Failures back off independently. After an uncertain
 write, verify the remote comments and remove the corresponding `posting`
 file only if the request was never accepted. Disable the timer to stop intake.
